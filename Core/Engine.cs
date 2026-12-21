@@ -80,16 +80,27 @@ public static class Engine {
  }
  static (Change[]? Changes,string? Identity) KeylessChanges(Snapshot before,Snapshot after,int[]? beforeMap,int[]? afterMap,int[] active,int[] stable,CancellationToken token) {
   if(!before.Keyless&&!after.Keyless)return default;
-  var b=before.Rows.Select(r=>(r.Key,Row:Align(r.Value,beforeMap))).ToArray();
-  var counts=new Dictionary<string?[],int>(Math.Min(b.Length,1_000_000),new RowKeyComparer(active));
+  // 同じ列順なら不変の辞書を再走査。列順が違うときだけ整列済みの行を保持する。
+  IEnumerable<KeyValuePair<string,string?[]>> b=before.Rows;
+  if(beforeMap!=null)b=before.Rows.Select(r=>{
+   token.ThrowIfCancellationRequested();
+   return KeyValuePair.Create(r.Key,Align(r.Value,beforeMap));
+  }).ToArray();
+  var counts=new Dictionary<string?[],int>(Math.Min(before.Rows.Count,1_000_000),new RowKeyComparer(active));
   foreach(var (_,row) in b){token.ThrowIfCancellationRequested();counts[row]=counts.GetValueOrDefault(row)+1;}
+  bool Take(string?[] row) {
+   if(!counts.TryGetValue(row,out var count)||count==0)return false;
+   counts[row]=count-1;
+   return true;
+  }
   var added=new List<(string Key,string?[] Row)>();
-  foreach(var (key,row) in after.Rows){token.ThrowIfCancellationRequested();var aligned=Align(row,afterMap);if(counts.TryGetValue(aligned,out var count)&&count>0)counts[aligned]=count-1;else added.Add((key,aligned));}
+  foreach(var (key,row) in after.Rows){token.ThrowIfCancellationRequested();var aligned=Align(row,afterMap);if(!Take(aligned))added.Add((key,aligned));}
   var removed=new List<(string Key,string?[] Row)>();
-  foreach(var item in b){token.ThrowIfCancellationRequested();if(counts[item.Row]>0){counts[item.Row]--;removed.Add(item);}}
+  foreach(var item in b){token.ThrowIfCancellationRequested();if(Take(item.Value))removed.Add((item.Key,item.Value));}
   // 重複行は集合に潰さず件数差を残す。変更なしの行を除いてから識別列候補を調べる。
-  Dictionary<string,(string Key,string?[] Row)>? best=null;var bestIndex=-1;var tied=false;
+  Dictionary<string,(string Key,string?[] Row)>? best=null;var bestIndex=-1;
   foreach(var index in stable) {
+   if(removed.Count==0||added.Count==0)break;
    Dictionary<string,(string Key,string?[] Row)?> Unique(List<(string Key,string?[] Row)> rows) {
     var values=new Dictionary<string,(string Key,string?[] Row)?>(StringComparer.Ordinal);
     foreach(var row in rows){token.ThrowIfCancellationRequested();if(row.Row[index] is {} value){if(!values.TryAdd(value,row))values[value]=null;}}
@@ -98,19 +109,22 @@ public static class Engine {
    var old=Unique(removed);var next=Unique(added);var candidate=new Dictionary<string,(string Key,string?[] Row)>(StringComparer.Ordinal);
    foreach(var (value,row) in old){token.ThrowIfCancellationRequested();if(row is {} source&&next.TryGetValue(value,out var target)&&target is {} destination)candidate.Add(source.Key,destination);}
    if(candidate.Count==0)continue;
-   if(best==null||candidate.Count>best.Count){best=candidate;bestIndex=index;tied=false;}
-   else if(candidate.Count==best.Count&&!candidate.All(pair=>best.TryGetValue(pair.Key,out var other)&&other.Key==pair.Value.Key))tied=true;
+   if(best==null||candidate.Count>best.Count){best=candidate;bestIndex=index;}
+   else if(candidate.Count==best.Count&&!candidate.All(pair=>best.TryGetValue(pair.Key,out var other)&&other.Key==pair.Value.Key))bestIndex=-1;
   }
-  // 同点で異なる対応がある場合は、更新前の行を特定したとは扱わない。
-  if(tied){best=null;bestIndex=-1;}
-  var changes=new List<Change>();var used=new HashSet<string>(StringComparer.Ordinal);
-  foreach(var (key,row) in removed)if(best!=null&&best.TryGetValue(key,out var next)){token.ThrowIfCancellationRequested();used.Add(next.Key);changes.Add(new(key,"更新",row,next.Row,active.Where(i=>row[i]!=next.Row[i]).ToArray()));}
-  var remainingBefore=removed.Where(r=>best==null||!best.ContainsKey(r.Key)).ToArray();
-  var remainingAfter=added.Where(r=>!used.Contains(r.Key)).ToArray();var updates=Math.Min(remainingBefore.Length,remainingAfter.Length);
+  // 最高点は保持し、同点で対応が異なる場合は上回る候補が出るまで識別列を未確定にする。
+  var changes=new List<Change>();
+  if(best!=null&&bestIndex>=0) {
+   var used=new HashSet<string>(StringComparer.Ordinal);
+   foreach(var (key,row) in removed)if(best.TryGetValue(key,out var next)){token.ThrowIfCancellationRequested();used.Add(next.Key);changes.Add(new(key,"更新",row,next.Row,active.Where(i=>row[i]!=next.Row[i]).ToArray()));}
+   removed.RemoveAll(r=>best.ContainsKey(r.Key));
+   added.RemoveAll(r=>used.Contains(r.Key));
+  }
+  var updates=Math.Min(removed.Count,added.Count);
   // ponytail: 主キーなしでは更新と削除＋再追加を区別できない。件数の重なる分は更新表示とし、履歴が必要ならDB側の変更記録を使う。
   // 不明な更新前の値は割り当てない。更新後の行だけを出力し、全対象セルを黄色にする。DB間判定は別途ソート後の値で行う。
-  for(var i=0;i<remainingAfter.Length;i++){token.ThrowIfCancellationRequested();var (key,row)=remainingAfter[i];changes.Add(new("after:"+key,i<updates?"更新":"追加",null,row,active,updates>0));}
-  foreach(var (key,row) in remainingBefore.Skip(updates)){token.ThrowIfCancellationRequested();changes.Add(new("before:"+key,"削除",row,null,active,updates>0));}
+  for(var i=0;i<added.Count;i++){token.ThrowIfCancellationRequested();var (key,row)=added[i];changes.Add(new("after:"+key,i<updates?"更新":"追加",null,row,active,updates>0));}
+  foreach(var (key,row) in removed.Skip(updates)){token.ThrowIfCancellationRequested();changes.Add(new("before:"+key,"削除",row,null,active,updates>0));}
   return(changes.ToArray(),bestIndex<0?null:before.Columns[beforeMap?[bestIndex]??bestIndex]);
  }
  static string?[] MatchRow(Change c)=>c.After??c.Before!;

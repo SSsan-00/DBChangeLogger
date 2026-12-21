@@ -289,6 +289,73 @@ public sealed class GeneratedEvidenceTests
         }
     }
 
+    // 01dcbd7・00f5332。識別列の推定を止め、重複の相殺と前値不明の表示を独立に調べる。
+    [TestMethod]
+    public void KeylessResidualCopiesKeepTheirKeysValuesAndMultiplicity()
+    {
+        var spec=new TableSpec("public","heap",[],["stamp"],AutoMatch:true,AutoMatchExcluded:["x","y"]);
+        (string? X,string? Y)[] pool=[(null,""),("",null),("",""),("〈NULL〉",""),
+            ("a|b","c"),("a","b|c"),("A","b|c"),("a",null)];
+        for(int seed=0;seed<256;seed++) {
+            var random=new Random(seed);
+            (Snapshot Snapshot,List<(string Key,string?[] Row)> Rows) Make(string side,int count,int[] order) {
+                string[] names=["x","y","stamp"];
+                var snapshot=new Snapshot(order.Select(i=>names[i]).ToArray(),new(),DateTimeOffset.UnixEpoch,true);
+                var rows=new List<(string,string?[])>();
+                for(int i=0;i<count;i++) {
+                    var (x,y)=pool[random.Next(pool.Length)];
+                    var key="row:"+i;
+                    string?[] row=[x,y,side+i];
+                    rows.Add((key,row));
+                    snapshot.Rows.Add(key,order.Select(j=>row[j]).ToArray());
+                }
+                return (snapshot,rows);
+            }
+            var pb=Make("pb",seed%23,[0,1,2]);
+            var pa=Make("pa",random.Next(24),[2,0,1]);
+            var sb=Make("sb",random.Next(24),[1,2,0]);
+            var sa=Make("sa",seed%17,[1,0,2]);
+            var result=Engine.Compare(pb.Snapshot,pa.Snapshot,sb.Snapshot,sa.Snapshot,spec);
+            int Check(string side,List<(string Key,string?[] Row)> left,List<(string Key,string?[] Row)> right,IEnumerable<Change> actual) {
+                // 前の末尾から1件ずつ消すと、残るのは各値の先頭側のコピー。
+                var extra=new List<(string Key,string?[] Row)>();
+                foreach(var item in right) {
+                    var index=left.FindLastIndex(b=>b.Row[0]==item.Row[0]&&b.Row[1]==item.Row[1]);
+                    if(index<0)extra.Add(item);
+                    else left.RemoveAt(index);
+                }
+                var updates=Math.Min(left.Count,extra.Count);
+                var expected=extra.Select((a,i)=>new Change("after:"+a.Key,i<updates?"更新":"追加",null,a.Row,[0,1],updates>0))
+                    .Concat(left.Skip(updates).Select(b=>new Change("before:"+b.Key,"削除",b.Row,null,[0,1],updates>0)));
+                // 最終ソートは別の検査。キーで正規化し、重複・除外列の値・Changed・Uncertainも比較。
+                string Canonical(IEnumerable<Change> rows)=>JsonSerializer.Serialize(rows.OrderBy(c=>c.Key,StringComparer.Ordinal));
+                Assert.AreEqual(Canonical(expected),Canonical(actual.Where(c=>c.Operation!="変更なし")),$"seed={seed} {side}");
+                return Math.Max(left.Count,extra.Count);
+            }
+            int pg=Check("PG",pb.Rows,pa.Rows,result.Select(e=>e.Pg));
+            int sql=Check("SQL",sb.Rows,sa.Rows,result.Select(e=>e.Sql));
+            Assert.AreEqual(Math.Max(pg,sql),result.Count,$"seed={seed}");
+            if(pg!=sql)Assert.IsTrue(result.All(e=>!e.Match&&e.Different.SequenceEqual(new[]{0,1})),$"seed={seed}");
+        }
+    }
+
+    [TestMethod]
+    public void KeylessConflictingColumnsRequireAStrictlyBetterCandidate()
+    {
+        var spec=new TableSpec("public","heap",[],[],AutoMatch:true);
+        Snapshot Make(string?[] a,string?[] b)=>new(["x","y","z","id"],new(){["a"]=a,["b"]=b},DateTimeOffset.UnixEpoch,true);
+        var before=Make(["x","y","z","1"],[null,null,null,"2"]);
+        var after=Make(["x",null,"z","2"],[null,"y",null,"1"]);
+        // x と y は1件ずつで食い違う。z が x と同じ対応を再提案しても同点のまま。
+        var tied=Engine.Compare(before,after,before,after,spec with{AutoMatchExcluded=["id"]});
+        Assert.AreEqual(2,tied.Count);
+        Assert.IsTrue(tied.All(e=>e.Pg.Uncertain&&e.Pg.Before==null));
+        var resolved=Engine.Compare(before,after,before,after,spec);
+        Assert.AreEqual(2,resolved.Count);
+        Assert.IsTrue(resolved.All(e=>e.Match&&e.Pg.Before!=null&&e.Pg.After!=null&&e.Pg.Before[3]==e.Pg.After[3]));
+        Assert.ThrowsExactly<OperationCanceledException>(()=>Engine.Compare(before,after,before,after,spec,new CancellationToken(true)));
+    }
+
     [TestMethod]
     public void SavedPreviewKeepsRowBoundariesAndStyleAtEachCell()
     {
