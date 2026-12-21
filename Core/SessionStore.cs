@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Runtime.Versioning;
 namespace DbEvidence;
 public record SavedFilter(TableFilter Filter,string Join);
@@ -49,9 +50,37 @@ public static class SessionStore {
    var tag=reader.ReadBytes(32);if(!CryptographicOperations.FixedTimeEquals(mac.GetHashAndReset(),tag))throw new CryptographicException();
    file.Position=start;using var limited=new LimitedReadStream(file,end-start);using var aes=Aes.Create();aes.Key=key[..32];aes.IV=iv;
    using var crypto=new CryptoStream(limited,aes.CreateDecryptor(),CryptoStreamMode.Read);using var compressed=new BrotliStream(crypto,CompressionMode.Decompress);
-   var session=JsonSerializer.Deserialize<SavedSession>(compressed)??throw new InvalidDataException();compressed.CopyTo(Stream.Null);
+   var options=new JsonSerializerOptions{Converters={new StringArrayReader()}};
+   var session=JsonSerializer.Deserialize<SavedSession>(compressed,options)??throw new InvalidDataException();compressed.CopyTo(Stream.Null);
    if(session.Version is not (1 or 2 or 3 or 4 or 5))throw new InvalidDataException();return session;
   }finally{CryptographicOperations.ZeroMemory(key);}
+ }
+ // 読み込み1回だけで共有する。行ごとのListと拡張用配列を作らず、最後に行の配列だけを確定する。
+ // 旧版の列名・設定も同じJSON文字列配列。保存側と辞書のキーは標準のまま。
+ sealed class StringArrayReader:JsonConverter<string?[]> {
+  readonly List<string?> row=[];
+  readonly string?[] values=new string?[1024];
+  public override string?[] Read(ref Utf8JsonReader reader,Type type,JsonSerializerOptions options) {
+   if(reader.TokenType!=JsonTokenType.StartArray)throw new JsonException();
+   row.Clear();
+   while(reader.Read()) {
+    if(reader.TokenType==JsonTokenType.EndArray)return row.ToArray();
+    if(reader.TokenType==JsonTokenType.Null){row.Add(null);continue;}
+    if(reader.TokenType!=JsonTokenType.String)throw new JsonException();
+    row.Add(ReadValue(ref reader));
+   }
+   throw new JsonException();
+  }
+  // 短い反復値だけを固定容量で共有。衝突時もデコード後の文字列が完全に一致する場合だけ再利用する。
+  string ReadValue(ref Utf8JsonReader reader) {
+   if(reader.HasValueSequence||reader.ValueSpan.Length>128)return reader.GetString()!;
+   Span<char> buffer=stackalloc char[128];
+   var text=buffer[..reader.CopyString(buffer)];
+   ref var slot=ref values[(uint)string.GetHashCode(text)%values.Length];
+   if(slot!=null&&text.SequenceEqual(slot))return slot;
+   return slot=new string(text);
+  }
+  public override void Write(Utf8JsonWriter writer,string?[] value,JsonSerializerOptions options)=>throw new NotSupportedException();
  }
  // 末尾のHMACを暗号文としてCryptoStreamへ渡すとパディング検証が失敗するため、読み取り範囲を制限する。
  sealed class LimitedReadStream(Stream inner,long remaining):Stream {
