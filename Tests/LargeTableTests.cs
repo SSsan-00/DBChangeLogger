@@ -21,18 +21,19 @@ public sealed class LargeTableTests
         var measurements=new List<object>();
         var signatures=new Dictionary<string,string>();
         string Hash(string text)=>Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
-        void Measure(string name,Func<string> work)
+        void Measure(string name,Func<string> work)=>MeasureResult(name,work,Hash);
+        void MeasureResult<T>(string name,Func<T> work,Func<T,string> signature)
         {
-            signatures[name]=Hash(work()); // JITの初回実行を計測に含めない。
+            signatures[name]=signature(work()); // JITの初回実行を計測に含めない。
             var times=new List<double>();var allocations=new List<long>();
             for(var i=0;i<3;i++) {
                 GC.Collect();GC.WaitForPendingFinalizers();GC.Collect();
                 var allocated=GC.GetTotalAllocatedBytes(true);var watch=Stopwatch.StartNew();
                 var output=work();watch.Stop();var bytes=GC.GetTotalAllocatedBytes(true)-allocated;
-                Assert.AreEqual(signatures[name],Hash(output),"反復実行で結果が変わらないこと。");
+                Assert.AreEqual(signatures[name],signature(output),"反復実行で結果が変わらないこと。");
                 times.Add(watch.Elapsed.TotalMilliseconds);allocations.Add(bytes);
             }
-            measurements.Add(new{Name=name,Milliseconds=times.Order().ElementAt(1),AllocatedBytes=allocations.Order().ElementAt(1)});
+            measurements.Add(new{Name=name,Milliseconds=times.Order().ElementAt(1),AllocatedBytes=allocations.Order().ElementAt(1),SamplesMs=times,SampleBytes=allocations});
         }
         foreach(var (name,count,width,stride) in new[]{("sparse",300_000,16,1000),("wide",1000,300,1)}) {
             var columns=Enumerable.Range(0,width).Select(i=>i==0?"id":"col"+i).ToArray();
@@ -52,14 +53,30 @@ public sealed class LargeTableTests
                 var changes=Engine.Compare(before,afterSnapshot,before,afterSnapshot,spec);
                 Measure("wide-export",()=>Engine.Render(columns,changes,spec,before,afterSnapshot,before,afterSnapshot,true).SpreadsheetXml);
                 var xml=Engine.Render(columns,changes,spec,before,afterSnapshot,before,afterSnapshot,true).SpreadsheetXml;
-                Measure("wide-preview",()=>{
-                    var preview=Engine.ReadPreview(xml);
-                    return $"{preview.Rows.Length}/{preview.ColumnCount}/{preview.Rows[3][2].Value}/{preview.Rows[^1][2].Value}";
-                });
+                MeasureResult("wide-preview",()=>Engine.ReadPreview(xml),PreviewSignature);
+                // 実画面と同じ自動比較、サマリー、1表でも行う連結、全セルのプレビューまで。
+                var automatic=spec with{AutoMatch=true,Definition=columns.Select(c=>new TableColumn(c,c=="id"?"Int32":"String",c=="id"?"integer":"text")).ToArray()};
+                (string Xml,ResultSummary[] Results,EvidencePreview Preview) Workflow()
+                {
+#if DBCL_BASELINE
+                    var rows=Engine.Compare(before,afterSnapshot,before,afterSnapshot,automatic);
+                    var table=Engine.Render(columns,rows,automatic,before,afterSnapshot,before,afterSnapshot,true).SpreadsheetXml;
+                    var summaries=rows.Select(e=>new ResultSummary(e.Key,e.Pg.Operation,e.Sql.Operation,
+                        string.Join(", ",e.Pg.Changed.Union(e.Sql.Changed).Select(i=>columns[i])),e.Match?"一致":"不一致",automatic.Name)).ToArray();
+                    var combined=Engine.CombineSpreadsheetXml([table]);
+                    return (combined,summaries,Engine.ReadPreview(combined));
+#else
+                    using var book=new EvidenceWorkbook();
+                    book.Add(before,afterSnapshot,before,afterSnapshot,automatic);
+                    return book.Finish();
+#endif
+                }
+                MeasureResult("wide-workflow",Workflow,r=>Hash(r.Xml)+"/"+Hash(JsonSerializer.Serialize(r.Results))+"/"+PreviewSignature(r.Preview));
                 if(OperatingSystem.IsWindows()) {
+                    Action<string,SavedSession> save=SessionStore.Save;
                     var path=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".bin");
                     var session=new SavedSession(5,"benchmark",name,"","",[],spec,spec,before,before,xml,[],"","",Targets:[new(spec,spec,before,before)]);
-                    try {Measure("wide-save",()=>{SessionStore.Save(path,session);return new FileInfo(path).Length.ToString(CultureInfo.InvariantCulture);});}
+                    try {Measure("wide-save",()=>{save(path,session);return new FileInfo(path).Length.ToString(CultureInfo.InvariantCulture);});}
                     finally {File.Delete(path);}
                 }
             }
@@ -75,6 +92,16 @@ public sealed class LargeTableTests
             foreach(var (key,value) in signatures)Assert.AreEqual(original.RootElement.GetProperty("Signatures").GetProperty(key).GetString(),value,key+"の出力が改善前と完全一致すること。");
         }
         TestContext.WriteLine(File.ReadAllText(reportPath));
+    }
+
+    // 行の境界・順番・全セルの文字と色を含む。計測区間外で検証する。
+    internal static string PreviewSignature(EvidencePreview preview)
+    {
+        using var hash=System.Security.Cryptography.SHA256.Create();
+        using var stream=new System.Security.Cryptography.CryptoStream(Stream.Null,hash,System.Security.Cryptography.CryptoStreamMode.Write);
+        JsonSerializer.Serialize(stream,preview);
+        stream.FlushFinalBlock();
+        return Convert.ToHexString(hash.Hash!);
     }
 
     [TestMethod]

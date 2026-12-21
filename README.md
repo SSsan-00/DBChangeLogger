@@ -151,7 +151,7 @@ dotnet test Tests/Tests.csproj --filter "TestCategory=ExcelArtifact"
 
 通常の `Publish.ps1` は暗号化設定の生成前に、両DBへの接続とテーブル一覧の読み取りを確認します。各DBで最大30秒、どちらか失敗したら既存設定と配布ZIPを更新しません。接続情報を含み得る例外本文は表示しません。`-DemoOnly` はDBへ接続せず確認用ビルドを作ります。作成者PCで成功しても、利用者PCのネットワーク・Windows認証の権限は別途確認してください。
 
-今回の比較・出力処理の性能測定と振る舞いの同一性検証は [2026-10-08の改善記録](BENCHMARK-TUNING.md) を参照してください。
+比較・出力処理の実測値と再現手順は [ベンチマーク記録](BENCHMARK-TUNING.md)、履歴ごとの回帰テストと比較・表示の前提は [品質監査](QUALITY-AUDIT.md) を参照してください。
 
 DBからの取得速度の測定は [DB取得の高速化](BENCHMARK-CAPTURE.md) を参照してください。
 
