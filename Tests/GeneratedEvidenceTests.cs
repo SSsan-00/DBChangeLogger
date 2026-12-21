@@ -171,6 +171,69 @@ public sealed class GeneratedEvidenceTests
         }
     }
 
+    // 702afcf / 812dfb4。小表では頻度辞書の代わりに1件ずつ相殺し、分離できる行対を直接探す。
+    [TestMethod]
+    public void AutomaticSortMatchesMultisetRankingAndPairSeparation()
+    {
+        string[] columns=["id","a","b","c","d","e","state","skip"];
+        string?[] values=[null,null,"","A","a","é","e\u0301","I","ı","0","00"];
+        var spec=new TableSpec("public","rank",["id"],["skip"],ComparisonIgnored:["e"],AutoMatch:true);
+        var active=Enumerable.Range(0,7).ToArray();
+        for(var seed=0;seed<256;seed++) {
+            var random=new Random(seed);
+            (Snapshot Before,Snapshot After,Change[] Changes) Make(int count) {
+                var before=new Snapshot(columns,new(),DateTimeOffset.UnixEpoch);
+                var after=before with{Rows=new()};
+                var changes=new List<Change>();
+                foreach(var n in Enumerable.Range(0,count+1).OrderBy(_=>random.Next())) {
+                    var key=n.ToString(CultureInfo.InvariantCulture);
+                    string?[] row=[key,null,null,null,null,null,"new","x"];
+                    for(var i=1;i<=5;i++)row[i]=values[random.Next(1+(seed+i)%values.Length)];
+                    var old=row.ToArray();old[7]="ignored";
+                    if(n==count){before.Rows.Add(key,old);after.Rows.Add(key,row);continue;}
+                    var op=seed%3==0?"更新":new[]{"追加","削除","更新"}[random.Next(3)];
+                    if(op=="更新"){old[6]="old";if(seed%2==1)old[random.Next(1,6)]="old";}
+                    if(op!="追加")before.Rows.Add(key,old);
+                    if(op!="削除")after.Rows.Add(key,row);
+                    changes.Add(new(key,op,op=="追加"?null:old,op=="削除"?null:row,[]));
+                }
+                return (before,after,changes.ToArray());
+            }
+            var pg=Make(seed%12);var sql=Make(seed%4==0?seed%12:seed/12%11);
+            var both=pg.Changes.Concat(sql.Changes).ToArray();
+            static string? Value(Change c,int i)=>(c.After??c.Before!)[i];
+            (bool,int,int,int,int,int) Score(int i) {
+                var p=pg.Changes.Select(c=>Value(c,i)).OfType<string>().ToList();
+                var s=sql.Changes.Select(c=>Value(c,i)).OfType<string>().ToList();
+                var remaining=s.ToList();
+                var unchanged=both.Count(c=>c.Operation=="更新"&&c.Before![i]==c.After![i]);
+                return (i!=0&&i!=5,unchanged,p.Count(remaining.Remove),p.Count+s.Count,
+                        p.Distinct().Count()+s.Distinct().Count(),-i);
+            }
+            var keys=new List<int>();
+            bool Splits(Change[] rows,int i)=>rows.Any(x=>rows.Any(y=>
+                Value(x,i)!=Value(y,i)&&keys.All(k=>Value(x,k)==Value(y,k))));
+            foreach(var i in active.OrderByDescending(Score))
+                if(keys.Count<3&&(Splits(pg.Changes,i)||Splits(sql.Changes,i)))keys.Add(i);
+
+            // 先頭の有効列 id は各DB内で一意。操作種別まで同点でも全列比較の先頭で決まる。
+            string[] Order(Change[] rows) {
+                var sorted=rows.OrderBy(_=>0);
+                foreach(var k in keys)sorted=sorted.ThenBy(c=>Value(c,k),StringComparer.Ordinal);
+                return sorted.ThenBy(c=>c.Operation,StringComparer.Ordinal).ThenBy(c=>c.Key,StringComparer.Ordinal)
+                    .Select(c=>c.Key).ToArray();
+            }
+            var actual=Engine.Compare(pg.Before,pg.After,sql.Before,sql.After,spec);
+            var label=$"seed={seed}";
+            Assert.AreEqual(Math.Max(pg.Changes.Length,sql.Changes.Length),actual.Count,label);
+            var names=keys.Select(i=>columns[i]).ToArray();
+            foreach(var item in actual)CollectionAssert.AreEqual(names,item.SortColumns!,label);
+            CollectionAssert.AreEqual(Order(pg.Changes),actual.Select(e=>e.Pg.Key).Where(k=>k!="").ToArray(),label);
+            CollectionAssert.AreEqual(Order(sql.Changes),actual.Select(e=>e.Sql.Key).Where(k=>k!="").ToArray(),label);
+            if(pg.Changes.Length!=sql.Changes.Length)Assert.IsTrue(actual.All(e=>!e.Match),label);
+        }
+    }
+
     [TestMethod]
     public void AutomaticOrderUsesNumericValuesAndJudgesExcludedSortCandidates()
     {

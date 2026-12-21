@@ -117,28 +117,34 @@ public static class Engine {
  static int[] SortKeys(Change[] pg,Change[] sql,int[] active,int[] preferred,CancellationToken token) {
   if(pg.Length<=1&&sql.Length<=1)return [];
   var total=pg.Length+sql.Length;
+  var p=new Dictionary<string,int>(StringComparer.Ordinal);
+  var s=new Dictionary<string,int>(StringComparer.Ordinal);
   var ranked=active.Select(index=>{
    token.ThrowIfCancellationRequested();
-   var known=0;var unchanged=0;
-   Dictionary<string,int> Counts(Change[] changes) {
-    var counts=new Dictionary<string,int>(StringComparer.Ordinal);
+   var known=0;var unchanged=0;var nonNull=0;
+   int Groups(Change[] changes,Dictionary<string,int> counts) {
+    counts.Clear();
+    var hasNull=false;
     foreach(var c in changes) {
      token.ThrowIfCancellationRequested();
-     if(MatchRow(c)[index] is {} v)counts[v]=counts.GetValueOrDefault(v)+1;
+     if(MatchRow(c)[index] is {} v){counts[v]=counts.GetValueOrDefault(v)+1;nonNull++;}else hasNull=true;
      if(c.Before!=null&&c.After!=null){known++;if(c.Before[index]==c.After[index])unchanged++;}
     }
-    return counts;
+    // NULLは順位の種類数に含めないが、単列でのグループ数にはDBごとに1つ加える。
+    return counts.Count+(hasNull?1:0);
    }
-   var p=Counts(pg);var s=Counts(sql);
+   var groups=Groups(pg,p)+Groups(sql,s);
    return new{Index=index,Preferred=preferred.Contains(index),Unchanged=known==0?0:(double)unchanged/known,
-    Overlap=p.Sum(pair=>Math.Min(pair.Value,s.GetValueOrDefault(pair.Key))),NonNull=p.Values.Sum()+s.Values.Sum(),Distinct=p.Count+s.Count};
+    Overlap=p.Sum(pair=>Math.Min(pair.Value,s.GetValueOrDefault(pair.Key))),NonNull=nonNull,Distinct=p.Count+s.Count,Groups=groups};
   }).OrderByDescending(c=>c.Preferred).ThenByDescending(c=>c.Unchanged).ThenByDescending(c=>c.Overlap).ThenByDescending(c=>c.NonNull).ThenByDescending(c=>c.Distinct).ThenBy(c=>c.Index).ToArray();
   var keys=new List<int>();
   int Distinct(Change[] changes,int[] indexes){var seen=new HashSet<string?[]>(new RowKeyComparer(indexes));foreach(var c in changes){token.ThrowIfCancellationRequested();seen.Add(MatchRow(c));}return seen.Count;}
   // 空のキーでは、空でないDBごとに1グループ。
   var distinct=Math.Min(pg.Length,1)+Math.Min(sql.Length,1);
   // ponytail: 変更行だけを貪欲に調べる。最小の複合キーの総当たり探索は行わず、同値なら全取得値で順番を固定する。
-  foreach(var candidate in ranked){var next=keys.Append(candidate.Index).ToArray();var count=Distinct(pg,next)+Distinct(sql,next);
+  foreach(var candidate in ranked){
+   var count=candidate.Groups;
+   if(keys.Count>0){var next=keys.Append(candidate.Index).ToArray();count=Distinct(pg,next)+Distinct(sql,next);}
    if(count>distinct){keys.Add(candidate.Index);distinct=count;}if(distinct==total||keys.Count==3)break;}
   if(keys.Count==0&&ranked.Length>0)keys.Add(ranked[0].Index);
   return keys.ToArray();
