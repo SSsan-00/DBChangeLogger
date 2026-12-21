@@ -2,6 +2,59 @@
 
 対象は初回公開から `7808014` までの23コミット。コミット名だけでは不具合と仕様変更を区別できないので、履歴の差分と現行の期待値を対応付けた。後で変更された仕様を古いまま固定しない。性能と測定範囲は [BENCHMARK-TUNING.md](BENCHMARK-TUNING.md) を参照。
 
+## 2026-12-22　b7756a3 からの追加監査
+
+Windows x64、論理CPU 4、SDK 9.0.313、.NET 9.0.15、Release。基準 A は `b7756a3` の未変更 Core。先行PRの一括出力は両側で有効。実装は Codex CLI 0.177.4 の GPT-6.3 Astra（High）を明示指定。`DBCL_BASELINE` は両側とも未定義。
+
+### 1　キー付き比較
+
+既存の MeasureCurrentComparisonAndWideExport で基準を測定。中央値は30万行の疎な比較＋JSON 472 ms、幅300列の比較＋JSON 159 ms、単表XML 1,195 ms、保存XMLの読込 2,475 ms、新規作成全体 2,300 ms。復元時の汎用XML解析には手を加えず、通常の取得でも繰り返すキー検索を対象とした。
+
+* 操作後の辞書が既定またはOrdinalの場合だけ並行して列挙し、キーが文字列として一致した位置ではその値を使用。最初のずれから通常の辞書検索に戻す。行順の一致を前提にしない。業務キーの不変性検査と変更判定は共通。
+* 辞書が不変で同じ比較子を共有すれば、操作前の異なるキーが操作後の同じキーに対応することはない。したがって検索成功数が後の要素数に等しければ全射で、追加検査を省ける。件数だけでは不可。前が a,A で後が a,z なら同数でも z が増える。後だけ大文字小文字を無視すると成功2件でも a を2回数える。この両例を EqualRowCountsDoNotRuleOutInsertions で固定。
+
+[全サンプルと共通の署名](BENCHMARK-KEYED.json) の各区間は [時間msの配列, 累積割当バイトの配列]。full は通常設定の基準と最終版。sparse は `DOTNET_TieredCompilation=0` で同じテストDLLと各版のCoreを使い、A1 B1 B2 A2（比較だけ変更）、A3 B3 B4 A4（最終版）の順に別プロセスで実行。各区間1回ウォームアップ後、GCを挟み3回。全比較JSONを計時外で毎回ハッシュ照合。自動比較では前後のキー文字列を別に生成。各DBで同じ合成入力を共有し、30万行×16列のうち1,000行ごとに更新。逆順と1件の削除＋追加も測定。
+
+| 区間 | A3 → B3 中央値 ms | A4 → B4 中央値 ms | A4 → B4 割当中央値 B |
+|---|---:|---:|---:|
+| 通常・同順 | 195.30 → 111.81 | 299.16 → 143.88 | 752,816 → 752,216 |
+| 自動・同順 | 705.02 → 116.68 | 381.34 → 132.53 | 864,472 → 864,608 |
+| 自動・逆順 | 766.07 → 227.80 | 502.04 → 477.92 | 863,896 → 864,608 |
+| 自動・入替 | 538.74 → 423.67 | 413.61 → 421.84 | 872,656 → 872,792 |
+
+同順では4組とも短縮。逆順は初回に496 → 750 ms、入替も一部で遅く、割当削減も主張しない。通常設定の単発比較では幅300列の比較が159 → 472 ms、新規作成全体が2,300 → 2,844 msと遅かった。変動が大きく原因は未確定。実DBの順序や全体性能への外挿はできない。
+
+追加検証：幅300列・1,000行を独立したハーネスで再計測。基準と最終版の Core DLL を同じ Release ハーネスに読み込ませ、前後のキー文字列は別インスタンスとした。段階コンパイルを無効にして A1 B1 B2 A2 順、各プロセスで2回ウォームアップ後5回測定。比較＋JSON は 282.42 → 315.90 ms と 287.73 → 283.93 ms、新規作成（比較・XML・集計・プレビュー生成）は 5.16 → 4.76 s と 4.77 → 4.62 s。比較 JSON と XML の署名、集計件数は全回一致。最初の大幅な悪化は再現しなかったが、幅広入力の高速化も断定しない。生データは同 JSON の wideRepeated。別の Windows WinForms スモークでは新規プレビュー・再読込・XMLの文字と色が単体38セル／複数69セルで一致した。
+
+### 2　列順の補正を共通化
+
+主キーあり・なしで別々に実装していた行の並べ替えを Align に統合。検証済みの列対応が恒等なら null で表し、元の配列を共有する。それ以外は出力位置 i に入力の map[i] を置く。業務・通常・自動比較に繰り返していたPG／SQLの引数列も Pg と Sql に集約。キーありでの未適用（null）とキーなしの変更0件（空配列）を区別する。公開シグネチャ、保存形式、出力処理は変更なし。
+
+第1段階直後から Engine.cs は26行追加、23行削除、作業ファイル39,276 → 38,604バイト。全体で本体は基準比16行増。整理後も基準と同じ61件成功。30回の参照比較、40シード100表の固定署名と連結XML全文、全プレビュー、キーなし・混在・業務キーの既存例を含む。full の全署名も一致。保存区間の署名だけはファイル長で、旧形式を含む復元は SessionStoreTests で別に確認。
+
+### 3　複数行の判定と表示の反例
+
+1f8308c、fca9ef5、ee644e2、7808014 の単発例を MultiRowUpdatesKeepBothBlocksAndJudgeRawValuesAcrossAllRows で拡張。通常／自動、両DB各0～4行、差なしまたは共通の任意の1行だけ差ありの計110例。入力件数から独立に前後段の位置、DB順、片側0件の代表行、両側0件、更新色、各サマリーと集約判定を求め、生成時とXML再読込後の両方を検査。件数差なら除外列も×。同数ならどの行でも値差があれば該当列は×。NULLと文字列「〈NULL〉」など4組は見た目が同じでも一致しない。
+
+隔離コピーで EvidenceWorkbook の `evidence.SelectMany(e=>e.Different)` を `evidence.TakeLast(1).SelectMany(e=>e.Different)` に変更。通常、両側2行、先頭だけ差ありで期待×に対し◯となり失敗。元ソースのコピー後は増分ビルドに変異版が残ったため、ファイル一致を確認し `--no-incremental` で再ビルドして成功。有限検査であり全入力の証明ではない。
+
+### 再実行と範囲
+
+下記は EVIDENCE_* 未設定の環境で、既存パッケージの復元後に実行。比較計測は基準側にも同じ Tests/LargeTableTests.cs を使い、各版を事前ビルド。基準レポート取得後に候補側で `EVIDENCE_TUNING_BASELINE` にその絶対パスを設定し、出力先を変更する。full は最後の2つの設定（段階コンパイルと疎な比較限定）を省いて別に採取。
+
+```powershell
+$env:EVIDENCE_RUN_PERFORMANCE='1'
+$env:EVIDENCE_PERFORMANCE_ROWS='100000'
+$env:EVIDENCE_BUSINESS_REPORT="$PWD/artifacts/million.json"
+dotnet test Tests/Tests.csproj -c Release --no-restore --filter "FullyQualifiedName!~ConfigureTests&FullyQualifiedName!~RealDatabases&FullyQualifiedName!~CapturePerformanceTests&FullyQualifiedName!~ExcelArtifactTests"
+$env:EVIDENCE_TUNING_REPORT="$PWD/artifacts/sparse.json"
+$env:DOTNET_TieredCompilation='0'
+$env:EVIDENCE_TUNING_SPARSE_ONLY='1'
+dotnet test Tests/Tests.csproj -c Release --no-build --filter FullyQualifiedName~MeasureCurrentComparisonAndWideExport
+```
+
+最終65件成功、失敗0、スキップ2（計測と1億行）。10万行の参照比較と100万行の業務・自動・キーなしを含む。計測は別途成功。App の Release ビルドは警告・エラー0。ローカルの一時STAテストからビルド済み DBChangeLogger.dll の実際のエントリーポイントを `--demo` と `--demo-multi` で個別に呼び、表示後にXML全文、結果数1／2、仮想グリッド11×5／23×5の全値を照合した。期待値は単表描画と既存の連結・再読込から作成。両フラグでexeも非表示で直接起動し、入力待ちと単一起動用Mutexを確認してテストプロセスを終了した。非表示のままタイトルは取得できなかった。追加2テストは基準のCoreでも成功。通常起動時の自動復元、画面の見た目・DPI、接続設定CLI、DB統合・取得、クリップボード、Excel、配布物は未検証。
+
 ## 2026-12-21 の実行記録
 
 Windows x64 / .NET 9 Releaseでアプリをビルド。MSTest全73件のうち66件成功、失敗0件、明示実行用7件スキップ。100,000行の旧参照実装との照合と100万行の業務・自動・キーなし比較を有効にした。参照実装は `7808014` とは異なるため、その速度比は今回の改善値に含めない。別実行した MeasureCurrentComparisonAndWideExport も成功し、重複を除いて67件成功。
