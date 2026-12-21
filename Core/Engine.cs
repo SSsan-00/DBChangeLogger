@@ -33,6 +33,12 @@ public static class Engine {
  await using var tx=await db.BeginTransactionAsync(System.Data.IsolationLevel.Serializable,cancellationToken);
  await using var cmd=CreateSelectCommand(db,pg,spec);cmd.Transaction=tx;
  await using var reader=await cmd.ExecuteReaderAsync(cancellationToken);
+ var (columns,rows)=await ReadRows(reader,pg,spec,previous,cancellationToken,progress,expectedRows);
+ await reader.DisposeAsync();await tx.CommitAsync(cancellationToken);
+ return new(columns,rows,DateTimeOffset.UtcNow,spec.Keys.Length==0);
+ }
+ internal static async Task<(string[] Columns,Dictionary<string,string?[]> Rows)> ReadRows(DbDataReader reader,bool pg,TableSpec spec,
+ Snapshot? previous,CancellationToken cancellationToken,IProgress<int>? progress,long expectedRows) {
  var columns=Enumerable.Range(0,reader.FieldCount).Select(reader.GetName).ToArray();
  if(columns.Distinct(StringComparer.OrdinalIgnoreCase).Count()!=columns.Length) throw new InvalidOperationException("重複する列名があります。");
  var keys=spec.Keys.Select(k=>Array.FindIndex(columns,c=>string.Equals(c,k,StringComparison.OrdinalIgnoreCase))).ToArray();
@@ -48,20 +54,29 @@ public static class Engine {
  var reuse=spec.Keys.Length>0&&previous!=null&&!previous.Keyless&&columns.SequenceEqual(previous.Columns,StringComparer.OrdinalIgnoreCase);
  var readers=Enumerable.Range(0,columns.Length).Select(i=>ValueReader(reader.GetFieldType(i))).ToArray();
  var keyValues=new string?[keys.Length];
+ var cursor=reuse?previous!.Rows.GetEnumerator():default;
+ string?[]? scratch=null;
  while(await reader.ReadAsync(cancellationToken)) {
- var row=new string?[columns.Length];for(var i=0;i<row.Length;i++)row[i]=reader.IsDBNull(i)?null:readers[i](reader,i);
+ // 同じ位置の行は書式変換時の候補にすぎない。行の対応は必ず主キーで確認する。
+ var candidate=reuse&&cursor.MoveNext()?cursor.Current:default;
+ var row=scratch??new string?[columns.Length];scratch=null;
+ for(var i=0;i<row.Length;i++)row[i]=reader.IsDBNull(i)?null:readers[i](reader,i,candidate.Value?[i]);
  if(matchIndexes.Length>0)ValidateMatchingRow(row,matchIndexes,matchingRows,spec,pg?"PostgreSQL":"SQL Server");
  for(var i=0;i<keys.Length;i++){keyValues[i]=row[keys[i]];if(keyValues[i]==null)throw new InvalidOperationException("主キーがNULLです。");}
  // 複合キーを区切り文字で連結すると値に区切り文字がある場合に衝突するため、JSON配列で識別する。
  var key=keys.Length==0?"row:"+rows.Count.ToString(CultureInfo.InvariantCulture):System.Text.Json.JsonSerializer.Serialize(keyValues);
- if(reuse&&previous!.Rows.TryGetValue(key,out var old)) {
+ string?[]? old=null;
+ if(candidate.Key==key){key=candidate.Key;old=candidate.Value;}
+ else if(reuse)previous!.Rows.TryGetValue(key,out old);
+ if(old!=null) {
  var same=true;for(var i=0;i<row.Length;i++)if(row[i]==old[i])row[i]=old[i];else same=false;
- if(same)row=old;
+ // 対応列の重複検査用集合に登録した配列は書き換えない。
+ if(same){if(matchingRows==null)scratch=row;row=old;}
  }
  if(!rows.TryAdd(key,row)){if(spec.BusinessIdentity)throw ConfigurationError(spec,$"{(pg?"PostgreSQL":"SQL Server")}の操作前後の識別列（{string.Join(", ",spec.Keys)}）が重複しています。別の対応列を選択してください。");throw new InvalidOperationException("主キーが一意ではありません。");}
  if(rows.Count%10000==0)progress?.Report(rows.Count);
  }
- progress?.Report(rows.Count);await reader.DisposeAsync(); await tx.CommitAsync(cancellationToken); return new(columns,rows,DateTimeOffset.UtcNow,keys.Length==0);
+ progress?.Report(rows.Count);return(columns,rows);
  }
  // 行配列をコピーせず、指定列の値だけで一意性を検証する。検証用集合は取得終了時に解放する。
  sealed class RowKeyComparer(int[] indexes):IEqualityComparer<string?[]> {
@@ -187,15 +202,33 @@ public static class Engine {
  if(seen!=null&&!seen.Add(row))throw ConfigurationError(spec,$"{database}のDB間の対応列（{string.Join(", ",spec.MatchKeys!)}）が重複しています。複数列の組み合わせなどを選択してください。");
  }
  // 型は列ごとに一度だけ判定。主要な値型はobjectへのボックス化を避け、Normalizeと同じ書式を使う。
- internal static Func<DbDataReader,int,string?> ValueReader(Type type)=>Type.GetTypeCode(type) switch {
- TypeCode.Int32=>static(r,i)=>r.GetInt32(i).ToString(CultureInfo.InvariantCulture),
- TypeCode.Int64=>static(r,i)=>r.GetInt64(i).ToString(CultureInfo.InvariantCulture),
- TypeCode.Decimal=>static(r,i)=>r.GetDecimal(i).ToString("G29",CultureInfo.InvariantCulture),
- TypeCode.DateTime=>static(r,i)=>r.GetDateTime(i).ToString("yyyy-MM-ddTHH:mm:ss.fffffff",CultureInfo.InvariantCulture),
- TypeCode.Boolean=>static(r,i)=>r.GetBoolean(i).ToString(),
- TypeCode.String=>static(r,i)=>r.GetString(i),
- _=>static(r,i)=>Normalize(r.GetValue(i))
+ internal delegate string? ReadValue(DbDataReader reader,int index,string? previous=null);
+ internal static ReadValue ValueReader(Type type)=>Type.GetTypeCode(type) switch {
+ TypeCode.Int32=>static(r,i,p)=>FormatValue(r.GetInt32(i),p),
+ TypeCode.Int64=>static(r,i,p)=>FormatValue(r.GetInt64(i),p),
+ TypeCode.Decimal=>static(r,i,p)=>FormatValue(r.GetDecimal(i),p,"G29"),
+ TypeCode.DateTime=>DateReader(),
+ TypeCode.Boolean=>static(r,i,p)=>r.GetBoolean(i).ToString(),
+ TypeCode.String=>static(r,i,p)=>r.GetString(i),
+ _=>static(r,i,p)=>Normalize(r.GetValue(i))
  };
+ // 同じ値を文字列に作り直さず、正規化した文字列を完全一致で比較する。
+ static string FormatValue<T>(T value,string? previous,string? format=null) where T:struct,ISpanFormattable {
+ if(previous!=null) {
+ Span<char> buffer=stackalloc char[64];
+ if(value.TryFormat(buffer,out var length,format,CultureInfo.InvariantCulture))
+ return buffer[..length].SequenceEqual(previous)?previous:new string(buffer[..length]);
+ }
+ return value.ToString(format,CultureInfo.InvariantCulture);
+ }
+ static ReadValue DateReader() {
+ DateTime last=default;string? text=null;
+ return (reader,index,previous)=>{
+ var value=reader.GetDateTime(index);
+ if(text!=null&&value==last)return text;
+ last=value;return text=FormatValue(value,previous,"yyyy-MM-ddTHH:mm:ss.fffffff");
+ };
+ }
  public static async Task<(Snapshot Pg,Snapshot Sql)> CapturePair(string pgConnection,string sqlConnection,TableSpec pgSpec,TableSpec sqlSpec,
  Snapshot? pgPrevious=null,Snapshot? sqlPrevious=null,(long Pg,long Sql) expectedCounts=default,CancellationToken cancellationToken=default,
  IProgress<(bool Pg,int Count)>? progress=null) {

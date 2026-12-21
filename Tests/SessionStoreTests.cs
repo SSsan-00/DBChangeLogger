@@ -7,6 +7,29 @@ namespace DbEvidenceTests;
 public class SessionStoreTests {
  [TestMethod]
  [SupportedOSPlatform("windows")]
+ public void RestoreKeepsIndependentArraysEscapesAndExactValuesAcrossBufferBoundaries() {
+  if(!OperatingSystem.IsWindows()){Assert.Inconclusive("Windows DPAPIの検証です。");return;}
+  var path=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".bin");
+  var rows=new Dictionary<string,string?[]>(StringComparer.Ordinal);
+  for(var i=0;i<4096;i++)rows.Add(i.ToString(),[i.ToString(),null,"","NULL","a","A","\r\n\"\\日本語😀"]);
+  rows.Add("x",[new string('長',70000)]);rows.Add("X",[]);rows.Add("repeat",["同値","同値"]);
+  var snapshot=new Snapshot(["A","B","C","D","E","F","G"],rows,DateTimeOffset.UtcNow);
+  var state=new SavedSession(5,"test","t","","",[],null,null,snapshot,null,null,[],"","");
+  try {
+   SessionStore.Save(path,state);
+   var restored=SessionStore.Load(path).PgBefore!.Rows;
+   Assert.AreEqual(rows.Count,restored.Count);
+   foreach(var (key,values) in rows)CollectionAssert.AreEqual(values,restored[key]);
+   Assert.AreNotSame(restored["0"],restored["1"]);
+   Assert.AreSame(restored["repeat"][0],restored["repeat"][1]);
+   // 一時ファイルを作れない場合も元のセッションは読み込める。
+   Directory.CreateDirectory(path+".tmp");
+   Assert.ThrowsExactly<UnauthorizedAccessException>(()=>SessionStore.Save(path,state with{Table="other"}));
+   Assert.AreEqual("t",SessionStore.Load(path).Table);
+  }finally{File.Delete(path);if(Directory.Exists(path+".tmp"))Directory.Delete(path+".tmp");}
+ }
+ [TestMethod]
+ [SupportedOSPlatform("windows")]
  public void OldAndTwoTableEvidenceRestoreWithoutReformatting() {
   if(!OperatingSystem.IsWindows()){Assert.Inconclusive("Windows DPAPIの検証です。");return;}
   var d=DemoEvidence.CreateSingleUpdate();var path=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".bin");

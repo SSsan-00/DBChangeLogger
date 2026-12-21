@@ -1,0 +1,91 @@
+using System.Data;
+using System.Text.Json;
+using DbEvidence;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace DbEvidenceTests;
+
+[TestClass]
+public class SnapshotReaderTests
+{
+    static readonly TableSpec spec=new("public","generated",["ID"],[],AutoMatch:true);
+    static async Task<Snapshot> Read(DataTable table,Snapshot? previous=null,TableSpec? settings=null,
+        CancellationToken token=default,IProgress<int>? progress=null)
+    {
+        using var reader=table.CreateDataReader();
+        var (columns,rows)=await Engine.ReadRows(reader,true,settings??spec,previous,token,progress,1);
+        return new(columns,rows,DateTimeOffset.UtcNow,(settings??spec).Keys.Length==0);
+    }
+
+    [TestMethod]
+    public async Task GeneratedRowsPreserveCanonicalValuesAndKeysAcrossReordering()
+    {
+        var table=new DataTable();
+        foreach(var (name,type) in new[]{("id",typeof(int)),("amount",typeof(decimal)),("time",typeof(DateTime)),
+            ("revision",typeof(long)),("label",typeof(string)),("data",typeof(byte[]))})table.Columns.Add(name,type);
+        var random=new Random(713);
+        string?[] labels=[null,"","NULL","a","A","日本語\r\n\"\\","😀"];
+        for(var i=0;i<2048;i++)
+            table.Rows.Add(i,random.NextInt64()/100m,new DateTime(2026,1,1).AddTicks(i/3),long.MinValue+i,
+                labels[i%labels.Length],new byte[]{(byte)i,255});
+        var before=await Read(table);
+        var next=table.Copy();
+        next.Rows[1][1]=decimal.MinValue;
+        next.Rows[2][2]=DateTime.MaxValue;
+        next.Rows[3][4]="A";
+        next.Rows[4][4]=DBNull.Value;
+        next.Rows[5][3]=long.MaxValue;
+        next.Rows.RemoveAt(1000);
+        next.ImportRow(table.Rows[1000]);
+        next.Rows.Add(-1,0.00m,DateTime.MinValue,0L,"",DBNull.Value);
+        var after=await Read(next,before);
+        Assert.AreEqual(next.Rows.Count,after.Rows.Count);
+        foreach(DataRow r in next.Rows) {
+            var values=r.ItemArray.Select(v=>Engine.Normalize(v!)).ToArray();
+            var key=JsonSerializer.Serialize(new[]{values[0]});
+            CollectionAssert.AreEqual(values,after.Rows[key]);
+            if(before.Rows.TryGetValue(key,out var old)&&values.SequenceEqual(old))Assert.AreSame(old,after.Rows[key]);
+        }
+        Assert.AreEqual("a",before.Rows["[\"3\"]"][4]);
+        Assert.AreEqual(6,Engine.Compare(before,after,before,after,spec).Count);
+    }
+
+    [TestMethod]
+    public async Task ReusedRowsStillDetectDuplicatesNullsAndCaseDifferences()
+    {
+        var table=new DataTable();
+        table.Columns.Add("id");table.Columns.Add("code");
+        table.Rows.Add("x","a");table.Rows.Add("X","A");table.Rows.Add("y","");
+        var match=spec with{MatchKeys=["code"]};
+        var before=await Read(table,settings:match);
+        table.Rows[2][1]="a";
+        await Assert.ThrowsExactlyAsync<ComparisonConfigurationException>(()=>Read(table,before,match));
+        table.Rows[2][1]=DBNull.Value;
+        await Assert.ThrowsExactlyAsync<ComparisonConfigurationException>(()=>Read(table,before,match));
+        table.Rows[2][0]=DBNull.Value;
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(()=>Read(table,before));
+        table.Rows.RemoveAt(2);
+        table.ImportRow(table.Rows[0]);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(()=>Read(table,before));
+        var keyless=spec with{Keys=[]};
+        var rows=await Read(table,settings:keyless);
+        Assert.AreEqual(3,rows.Rows.Count);
+        Assert.AreNotSame(rows.Rows["row:0"],rows.Rows["row:2"]);
+    }
+
+    [TestMethod]
+    public async Task ProgressCanCancelDuringReuseWithLowCountHint()
+    {
+        var table=new DataTable();table.Columns.Add("id",typeof(int));
+        for(var i=0;i<10001;i++)table.Rows.Add(i);
+        var before=await Read(table);
+        using var source=new CancellationTokenSource();
+        await Assert.ThrowsAsync<OperationCanceledException>(()=>Read(table,before,token:source.Token,progress:new Stop(source)));
+        Assert.AreEqual(10001,before.Rows.Count);
+    }
+
+    sealed class Stop(CancellationTokenSource source):IProgress<int>
+    {
+        public void Report(int count){Assert.AreEqual(10000,count);source.Cancel();}
+    }
+}
