@@ -1,8 +1,6 @@
 using System.Data.Common;
 using System.Globalization;
-using System.Net;
 using System.Text;
-using System.Xml.Linq;
 using System.Xml;
 using Npgsql;
 using Microsoft.Data.SqlClient;
@@ -112,20 +110,30 @@ public static class Engine {
  static int[] SortKeys(Change[] pg,Change[] sql,int[] active,int[] preferred,CancellationToken token) {
   if(pg.Length<=1&&sql.Length<=1)return [];
   string?[] Row(Change c)=>c.After??c.Before!;
-  var all=pg.Concat(sql).ToArray();
+  var total=pg.Length+sql.Length;
   var ranked=active.Select(index=>{
    token.ThrowIfCancellationRequested();
-   Dictionary<string,int> Counts(Change[] changes){var counts=new Dictionary<string,int>(StringComparer.Ordinal);foreach(var c in changes){token.ThrowIfCancellationRequested();if(Row(c)[index] is {} v)counts[v]=counts.GetValueOrDefault(v)+1;}return counts;}
-   var p=Counts(pg);var s=Counts(sql);var known=0;var unchanged=0;foreach(var c in all){token.ThrowIfCancellationRequested();if(c.Before!=null&&c.After!=null){known++;if(c.Before[index]==c.After[index])unchanged++;}}
+   var known=0;var unchanged=0;
+   Dictionary<string,int> Counts(Change[] changes) {
+    var counts=new Dictionary<string,int>(StringComparer.Ordinal);
+    foreach(var c in changes) {
+     token.ThrowIfCancellationRequested();
+     if(Row(c)[index] is {} v)counts[v]=counts.GetValueOrDefault(v)+1;
+     if(c.Before!=null&&c.After!=null){known++;if(c.Before[index]==c.After[index])unchanged++;}
+    }
+    return counts;
+   }
+   var p=Counts(pg);var s=Counts(sql);
    return new{Index=index,Preferred=preferred.Contains(index),Unchanged=known==0?0:(double)unchanged/known,
     Overlap=p.Sum(pair=>Math.Min(pair.Value,s.GetValueOrDefault(pair.Key))),NonNull=p.Values.Sum()+s.Values.Sum(),Distinct=p.Count+s.Count};
   }).OrderByDescending(c=>c.Preferred).ThenByDescending(c=>c.Unchanged).ThenByDescending(c=>c.Overlap).ThenByDescending(c=>c.NonNull).ThenByDescending(c=>c.Distinct).ThenBy(c=>c.Index).ToArray();
   var keys=new List<int>();
   int Distinct(Change[] changes,int[] indexes){var seen=new HashSet<string?[]>(new RowKeyComparer(indexes));foreach(var c in changes){token.ThrowIfCancellationRequested();seen.Add(Row(c));}return seen.Count;}
-  var distinct=Distinct(pg,[])+Distinct(sql,[]);
+  // 空のキーでは、空でないDBごとに1グループ。
+  var distinct=Math.Min(pg.Length,1)+Math.Min(sql.Length,1);
   // ponytail: 変更行だけを貪欲に調べる。最小の複合キーの総当たり探索は行わず、同値なら全取得値で順番を固定する。
   foreach(var candidate in ranked){var next=keys.Append(candidate.Index).ToArray();var count=Distinct(pg,next)+Distinct(sql,next);
-   if(count>distinct){keys.Add(candidate.Index);distinct=count;}if(distinct==all.Length||keys.Count==3)break;}
+   if(count>distinct){keys.Add(candidate.Index);distinct=count;}if(distinct==total||keys.Count==3)break;}
   if(keys.Count==0&&ranked.Length>0)keys.Add(ranked[0].Index);
   return keys.ToArray();
  }
@@ -279,9 +287,12 @@ public static class Engine {
  return new(key,b==null?(a==null?"変更なし":"追加"):a==null?"削除":changed.Length>0?"更新":"変更なし",b,a,changed);
  }
  var result=new List<Evidence>(candidates.Count);
- void Add(string key,Change p,Change s) {
- var diff=p.Operation!=s.Operation?judged:judged.Where(i=>p.After?[i]!=s.After?[i]).ToArray();
- result.Add(new(key,p,s,p.Operation==s.Operation&&diff.Length==0,diff));
+ var missing=new Change("","変更なし",null,null,[]);
+ void Add(string key,Change p,Change s,string[]? sortColumns=null) {
+ // 自動比較だけは削除前の値も判定に使う。旧方式では削除同士のAfterは両方null。
+ var pg=p.After??(automatic?p.Before:null);var sql=s.After??(automatic?s.Before:null);
+ var diff=p.Operation!=s.Operation?judged:judged.Where(i=>pg?[i]!=sql?[i]).ToArray();
+ result.Add(new(key,p,s,p.Operation==s.Operation&&diff.Length==0,diff,sortColumns));
  }
  if(automatic) {
  // 推定は変更行だけで行う。主キー・日時の差を対応付けから外しても、最終判定では必ず比較する。
@@ -306,12 +317,9 @@ public static class Engine {
  }
  try{Array.Sort(p,CompareRows);Array.Sort(s,CompareRows);}catch(InvalidOperationException) when(cancellationToken.IsCancellationRequested){throw new OperationCanceledException(cancellationToken);}
  }
- var missing=new Change("","変更なし",null,null,[]);
  for(var i=0;i<Math.Max(p.Length,s.Length);i++) {
  cancellationToken.ThrowIfCancellationRequested();var pg=i<p.Length?p[i]:missing;var sql=i<s.Length?s[i]:missing;
- var pr=pg.After??pg.Before;var sr=sql.After??sql.Before;
- var diff=pg.Operation!=sql.Operation?judged:judged.Where(c=>pr?[c]!=sr?[c]).ToArray();
- result.Add(new(pg.Operation=="変更なし"?sql.Key:pg.Key,pg,sql,pg.Operation==sql.Operation&&diff.Length==0,diff,sortNames));
+ Add(pg.Operation=="変更なし"?sql.Key:pg.Key,pg,sql,sortNames);
  }
  }else if(businessMatching) {
  Dictionary<string,List<Change>> Group(HashSet<string> keys,Snapshot before,Snapshot after,int[] beforeMap,int[] afterMap,bool beforeAligned,bool afterAligned) {
@@ -323,7 +331,6 @@ public static class Engine {
  }return groups;
  }
  var pgGroups=Group(candidates,pb,pa,identity,pm,true,pgAfterAligned);var sqlGroups=Group(sqlCandidates,sb,sa,bm,sm,sqlBeforeAligned,sqlAfterAligned);
- var missing=new Change("","変更なし",null,null,[]);
  foreach(var key in pgGroups.Keys.Concat(sqlGroups.Keys).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)) {
  cancellationToken.ThrowIfCancellationRequested();var p=pgGroups.GetValueOrDefault(key)??[];var s=sqlGroups.GetValueOrDefault(key)??[];
  // 同じ業務キーで削除＋再追加が起きても両方を残す。まず同種の操作を照合し、残りは種別不一致として扱う。
@@ -343,76 +350,15 @@ public static class Engine {
  for(var i=0;i<result.Count;i++){cancellationToken.ThrowIfCancellationRequested();result[i]=result[i] with{Match=false,Different=judged};}
  return result;
  }
- static string Visible(string? value) => value==null?"〈NULL〉":value.Length==0?"〈空文字〉":value.Replace("\r","\\r").Replace("\n","\\n").Replace("\t","\\t");
  public static (string Html,string Text,string SpreadsheetXml) Render(string[] columns,List<Evidence> evidence,TableSpec spec,Snapshot pb,Snapshot pa,Snapshot sb,Snapshot sa,bool spreadsheetOnly=false,CancellationToken cancellationToken=default) {
- var pgCount=evidence.Count(e=>e.Pg.Operation!="変更なし");var sqlCount=evidence.Count(e=>e.Sql.Operation!="変更なし");
- var sortColumns=spec.AutoMatch&&spec.MatchKeys==null?evidence.FirstOrDefault()?.SortColumns:null;
- var dataRows=evidence.Count==0?0:(long)Math.Max(1,pgCount)+Math.Max(1,sqlCount);
- if(dataRows*2+7+(spec.Ignored.Length>0?1:0)+(spec.Columns is {Length:>0}?1:0)+(spec.MatchKeys is {Length:>0}?1:0)+(spec.ComparisonIgnored is {Length:>0}?1:0)+(sortColumns is {Length:>0}?1:0)>1048576||columns.Length+2>16384)throw new InvalidOperationException(ExcelLimitError);
- // Excelの推測による日付・数値・数式への変換を防ぐため、DataのString型と書式@を両方維持する。
- // ここに追加した上部の行は、直前のExcel行数上限チェックにも反映する。
- XNamespace ss="urn:schemas-microsoft-com:office:spreadsheet";
- // XML宣言も最初から同じバッファへ書き、大きな完成文字列の連結コピーを避ける。
- var xml=new StringBuilder("<?xml version=\"1.0\" encoding=\"utf-8\"?>");
- using var writer=XmlWriter.Create(xml,new XmlWriterSettings{OmitXmlDeclaration=true,Indent=false});
- var styles=new XElement(ss+"Styles",new[]{"ffffff","d9e2f3","e2f0d9","dddddd","ffc7ce","fff2cc","ddebf7"}.Select(color=>new XElement(ss+"Style",new XAttribute(ss+"ID","C"+color),new XElement(ss+"NumberFormat",new XAttribute(ss+"Format","@")),new XElement(ss+"Alignment",new XAttribute(ss+"Vertical","Top")),new XElement(ss+"Interior",new XAttribute(ss+"Color","#"+color),new XAttribute(ss+"Pattern","Solid")),new XElement(ss+"Borders",new[]{"Bottom","Left","Right","Top"}.Select(side=>new XElement(ss+"Border",new XAttribute(ss+"Position",side),new XAttribute(ss+"LineStyle","Continuous"),new XAttribute(ss+"Weight",1)))))));
- var html=new StringBuilder("<html><head><meta charset='utf-8'></head><body><table xmlns:x='urn:schemas-microsoft-com:office:excel' border='1' style='border-collapse:collapse'>");var text=new StringBuilder();
- writer.WriteStartElement("Workbook",ss.NamespaceName);writer.WriteAttributeString("xmlns","ss",null,ss.NamespaceName);
- styles.WriteTo(writer);writer.WriteStartElement("Worksheet",ss.NamespaceName);writer.WriteAttributeString("ss","Name",ss.NamespaceName,"Evidence");writer.WriteStartElement("Table",ss.NamespaceName);
- void Row(IEnumerable<(string Value,string Color)> cells) {
- cancellationToken.ThrowIfCancellationRequested();
- writer.WriteStartElement("Row",ss.NamespaceName);
- if(!spreadsheetOnly)html.Append("<tr>");var first=true;
- foreach(var c in cells) {
- if(c.Value.Length>32767)throw new InvalidOperationException(ExcelLimitError);
- if(!spreadsheetOnly){html.Append("<td x:str style='mso-number-format:\"\\@\";white-space:pre-wrap;background-color:").Append(c.Color).Append("'><span style='mso-spacerun:yes'>").Append(WebUtility.HtmlEncode(c.Value)).Append("</span></td>");if(!first)text.Append('\t');text.Append(c.Value.Length>0&&"=+-@".Contains(c.Value[0])?"'"+c.Value:c.Value);first=false;}
- // 色は固定7種。セルごとに部分文字列とStyleID文字列を生成しない。
- var style=c.Color switch {"#ffffff"=>"Cffffff","#d9e2f3"=>"Cd9e2f3","#e2f0d9"=>"Ce2f0d9","#dddddd"=>"Cdddddd","#ffc7ce"=>"Cffc7ce","#fff2cc"=>"Cfff2cc","#ddebf7"=>"Cddebf7",_=>"C"+c.Color[1..]};
- writer.WriteStartElement("Cell",ss.NamespaceName);writer.WriteAttributeString("ss","StyleID",ss.NamespaceName,style);
- writer.WriteStartElement("Data",ss.NamespaceName);writer.WriteAttributeString("ss","Type",ss.NamespaceName,"String");writer.WriteAttributeString("xml","space",null,"preserve");writer.WriteString(c.Value);writer.WriteEndElement();writer.WriteEndElement();
+ using var book=new EvidenceWorkbook(spreadsheetOnly);
+ return book.Render(columns,evidence,spec,cancellationToken);
  }
- writer.WriteEndElement();if(!spreadsheetOnly){html.Append("</tr>");text.AppendLine();}
- }
-
- var condition=spec.Conditions.Length==0?"":" / 条件: "+string.Concat(spec.Conditions.Select((f,i)=>(i==0?"":" "+spec.JoinBefore(i)+" ")+$"({f.Column} {f.Operator} {f.Value}"+(f.Operator=="範囲"?$"〜{f.Upper}":"")+")"));
- Row(new[]{($"対象: {spec.Name}"+condition,"#ffffff")});
- if(spec.Columns is {Length:>0})Row(new[]{("取得列: "+string.Join(", ",columns),"#ffffff")});
- if(spec.Ignored.Length>0)Row(new[]{("除外列: "+string.Join(", ",spec.Ignored),"#ffffff")});
- if(sortColumns is {Length:>0})Row(new[]{("ソート: "+string.Join(" → ",sortColumns),"#ffffff")});
- if(spec.MatchKeys is {Length:>0})Row(new[]{("DB間の対応列: "+string.Join(", ",spec.MatchKeys)+(spec.BusinessIdentity?"（操作前後の識別にも使用）":""),"#ffffff")});
- if(spec.ComparisonIgnored is {Length:>0})Row(new[]{("DB間判定の除外列: "+string.Join(", ",spec.ComparisonIgnored),"#ffffff")});
- // 数百列の更新で各セルから変更列配列を再走査すると列数の二乗になる。行ごとに印を再利用する。
- var changedCells=new bool[columns.Length];
- foreach(var before in new[]{true,false}) {
- if(!before)Row(Array.Empty<(string Value,string Color)>());
- Row(new[]{(before?"操作前":"操作後","#ffffff")});
- Row(new[]{"DB","操作"}.Concat(columns).Select(c=>(c,"#d9e2f3")));
- foreach(var (db,pg,count) in new[]{("PostgreSQL",true,pgCount),("SQL Server",false,sqlCount)}) {
- foreach(var e in evidence) {
- var c=pg?e.Pg:e.Sql;
- // DBごとに変更行だけ出力する。変更が0件のDBだけ空欄の代表行を1行残し、行数は揃えない。
- if(c.Operation=="変更なし"){if(count>0)continue;Row(new[]{(db,"#ffffff"),(c.Operation,"#ffffff")}.Concat(columns.Select(_=>("","#ffffff"))));break;}
- // 対応不明の更新と、追加前・削除後の行なしは区別する。前表も後表と同じ順序で出力する。
- var values=before?c.Before:c.After;
- var missing=before&&c.Operation=="更新"?"〈対応不明〉":"〈行なし〉";
- Array.Clear(changedCells);foreach(var i in c.Changed)if((uint)i<(uint)changedCells.Length)changedCells[i]=true;
- Row(new[]{(db,"#ffffff"),(c.Operation,c.Operation=="追加"?"#ddebf7":c.Operation=="削除"?"#dddddd":"#ffffff")}.Concat(columns.Select((col,i)=>(values==null?missing:Visible(values[i]),c.Operation=="追加"?"#ddebf7":c.Operation=="削除"?"#dddddd":changedCells[i]?"#fff2cc":"#ffffff")))); }
- }
- }
- // 行数が異なる表は全列×。同数なら変更行の操作後を列ごとに集約する。
- var different=evidence.SelectMany(e=>e.Different).ToHashSet();
- Row(new[]{("判定","#d9e2f3"),("","#ffffff")}.Concat(columns.Select((col,i)=>pgCount!=sqlCount?("×","#ffc7ce"):spec.Ignored.Concat(spec.ComparisonIgnored??[]).Contains(col,StringComparer.OrdinalIgnoreCase)?("除外","#ffffff"):different.Contains(i)?("×","#ffc7ce"):("◯","#e2f0d9"))));
- if(!spreadsheetOnly)html.Append("</table></body></html>");
- writer.WriteEndElement();writer.WriteEndElement();writer.WriteEndElement();writer.Flush();
- return(spreadsheetOnly?"":html.ToString(),text.ToString(),xml.ToString());
-
- }
- // コピー用XMLそのものを読む。比較や色付けを別実装にすると、復元時・複数表・列別判定で表示がずれる。
- // shortcut: 表示値はRAMに保持する。変更行が大量でメモリ不足になる場合はXMLのページ単位読み取りへ移す。
+ // 保存されたXMLは旧形式を含むため、再描画せずに元のセルとスタイルを読む。
  public static EvidencePreview ReadPreview(string spreadsheetXml) {
   var rows=new List<PreviewCell[]>();var colors=new Dictionary<string,string>(StringComparer.Ordinal);var columns=0;
   using var reader=XmlReader.Create(new StringReader(spreadsheetXml),new XmlReaderSettings{DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null});
-  const string ns="urn:schemas-microsoft-com:office:spreadsheet";
+  const string ns=EvidenceWorkbook.Namespace;
   List<PreviewCell>? cells=null;var color="#ffffff";var value="";
   // セルごとのReadSubtreeは大量の一時オブジェクトを作るため、同じReaderで終端まで走査する。
   while(!reader.EOF) {
@@ -440,7 +386,7 @@ public static class Engine {
  }
  // 同じRenderで生成した表を1枚へ連結する。大量行をXMLツリーに展開せず、行単位でコピーする。
  public static string CombineSpreadsheetXml(IEnumerable<string> tables,CancellationToken cancellationToken=default) {
- const string ns="urn:schemas-microsoft-com:office:spreadsheet";var output=new StringBuilder("<?xml version=\"1.0\" encoding=\"utf-8\"?>");
+ const string ns=EvidenceWorkbook.Namespace;var output=new StringBuilder("<?xml version=\"1.0\" encoding=\"utf-8\"?>");
  using var writer=XmlWriter.Create(output,new XmlWriterSettings{OmitXmlDeclaration=true});
  writer.WriteStartElement("Workbook",ns);writer.WriteAttributeString("xmlns","ss",null,ns);
  var first=true;long rows=0;

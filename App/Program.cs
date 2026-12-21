@@ -59,7 +59,7 @@ class MainForm:Form {
  trackedList.SelectedIndexChanged+=(_,_)=>{if(!refreshingTargets&&execution==null&&trackedList.SelectedItem is TrackedTable target)ShowTarget(target);};
  settings=new Control[]{table,reload,ignoreInputs,projectionInputs,filterRows,addFilter,addTarget,removeTarget};
  var reset=new Button(){Text="設定・取得結果をリセット",AutoSize=true};
- reset.Click+=(_,_)=>{ClearCaptured();foreach(var c in settings)c.Enabled=true;after.Enabled=copy.Enabled=false;UpdateTableSelection();grid.DataSource=null;grid.Visible=false;rowCounts.Text="取得対象件数: 未確認";reload.Enabled=!string.IsNullOrEmpty(pgConnection);status.Text=(!string.IsNullOrEmpty(pgConnection)?"設定を変更できます。操作前から取得してください。":"接続先が設定されていません。作成者に設定済みのアプリを依頼してください。");};
+ reset.Click+=(_,_)=>{ClearCaptured();foreach(var c in settings)c.Enabled=true;after.Enabled=copy.Enabled=false;UpdateTableSelection();rowCounts.Text="取得対象件数: 未確認";reload.Enabled=!string.IsNullOrEmpty(pgConnection);status.Text=(!string.IsNullOrEmpty(pgConnection)?"設定を変更できます。操作前から取得してください。":"接続先が設定されていません。作成者に設定済みのアプリを依頼してください。");};
  var buttons=new FlowLayoutPanel(){Width=870,Height=34};buttons.Controls.AddRange(new Control[]{before,after,copy,reset,cancel});panel.Controls.Add(buttons);panel.Controls.Add(rowCounts);panel.Controls.Add(status);
  Controls.Add(grid);Controls.Add(panel);after.Enabled=false;
  grid.CellValueNeeded+=(_,e)=>{if(preview is {} p&&e.RowIndex<p.Rows.Length&&e.ColumnIndex<p.Rows[e.RowIndex].Length)e.Value=p.Rows[e.RowIndex][e.ColumnIndex].Value;};
@@ -74,13 +74,13 @@ class MainForm:Form {
  after.Click+=async(_,_)=>await Execute(CaptureAfter);
  copy.Click+=(_,_)=>{try{var data=new DataObject();data.SetData("XML Spreadsheet",false,new MemoryStream(Encoding.UTF8.GetBytes(spreadsheetXml!+"\0")));Clipboard.SetDataObject(data,true);status.Text="コピーしました。Excelの貼り付け先セルで Ctrl+V を押してください。";}catch{MessageBox.Show("コピーできませんでした。もう一度お試しください。");}};
  if(demo){
- var cases=multipleDemo?DemoEvidence.CreateMultiple():[DemoEvidence.CreateSingleUpdate()];var tables=new List<string>();var summaries=new List<ResultSummary>();
- foreach(var d in cases){var result=Engine.Compare(d.PgBefore,d.PgAfter,d.SqlBefore,d.SqlAfter,d.Spec);
- tables.Add(Engine.Render(d.PgBefore.Columns,result,d.Spec,d.PgBefore,d.PgAfter,d.SqlBefore,d.SqlAfter,true).SpreadsheetXml);
+ var cases=multipleDemo?DemoEvidence.CreateMultiple():[DemoEvidence.CreateSingleUpdate()];using var book=new EvidenceWorkbook();
+ foreach(var d in cases){
+ book.Add(d.PgBefore,d.PgAfter,d.SqlBefore,d.SqlAfter,d.Spec);
  var spec=d.Spec with{Definition=d.PgBefore.Columns.Select(c=>new TableColumn(c,"String","text")).ToArray()};
  targets.Add(new(spec,spec,d.PgBefore,d.SqlBefore,$"PG 前 {d.PgBefore.Rows.Count}件 → 後 {d.PgAfter.Rows.Count}件 / SQL Server 前 {d.SqlBefore.Rows.Count}件 → 後 {d.SqlAfter.Rows.Count}件"));
- summaries.AddRange(result.Select(e=>new ResultSummary(e.Key,e.Pg.Operation,e.Sql.Operation,string.Join(", ",e.Pg.Changed.Union(e.Sql.Changed).Select(i=>d.PgBefore.Columns[i])),e.Match?"一致":"不一致",spec.Name)));}
- spreadsheetXml=Engine.CombineSpreadsheetXml(tables);results=summaries.ToArray();RefreshResults();RefreshTargets();trackedList.SelectedIndex=0;
+ }
+ ShowWorkbook(book.Finish());RefreshTargets();trackedList.SelectedIndex=0;
  Text+="（検証用データ・DB接続なし）";
  foreach(var c in settings)c.Enabled=false;before.Enabled=after.Enabled=reset.Enabled=false;copy.Enabled=true;
  rowCounts.Text=string.Join(Environment.NewLine,targets.Select(t=>t.PgSpec.Name+" / "+t.Counts));
@@ -109,7 +109,7 @@ class MainForm:Form {
  stateBusy=true;Enabled=false;status.Text="前回の内容を復元中…";
  try {
  var restored=await Task.Run(()=>SessionStore.Load(SessionStore.DefaultPath));selectedTable=restored.Table;selectedColumns.Text=restored.Columns;ignore.Text=restored.Ignored;
- filterRows.Controls.Clear();foreach(var filter in restored.Filters){AddFilterRow();((FilterRow)filterRows.Controls[^1]).Restore(filter);}if(filterRows.Controls.Count==0)AddFilterRow();ResizeFilterRows();status.Text=restored.Status+"（前回の入力を復元）";
+ filterRows.Controls.Clear();foreach(var filter in restored.Filters)AddFilterRow().Restore(filter);if(filterRows.Controls.Count==0)AddFilterRow();ResizeFilterRows();status.Text=restored.Status+"（前回の入力を復元）";
  // 旧単一テーブルの保存データも、追跡対象1件として引き継ぐ。
  var savedTargets=restored.Targets??(restored.PgSpec!=null&&restored.SqlSpec!=null?[new TrackedTable(restored.PgSpec,restored.SqlSpec,restored.PgBefore,restored.SqlBefore,restored.Counts)]:[]);
  targets.AddRange(savedTargets.Select(t=>restored.ConnectionId==ConnectionId?t:t with{PgBefore=null,SqlBefore=null,Counts=""}));RefreshTargets();
@@ -122,12 +122,15 @@ class MainForm:Form {
  }catch{status.Text="前回の保存データを復元できませんでした。操作前から取得してください。";}
  finally{stateBusy=false;Enabled=true;}
  }
- async void RefreshResults(){
+ void ShowWorkbook((string Xml,ResultSummary[] Results,EvidencePreview Preview) book) {
+ spreadsheetXml=book.Xml;results=book.Results;RefreshResults(book.Preview);
+ }
+ async void RefreshResults(EvidencePreview? prepared=null){
   var xml=spreadsheetXml;preview=null;grid.RowCount=0;grid.Columns.Clear();grid.Visible=false;
   if(xml==null||results.Length==0)return;
   try {
    // セルの描画はVirtualModeで可視範囲だけ行う。XMLの読み取りはUIスレッドを塞がない。
-   var data=await Task.Run(()=>Engine.ReadPreview(xml));if(IsDisposed||!ReferenceEquals(xml,spreadsheetXml))return;
+   var data=prepared??await Task.Run(()=>Engine.ReadPreview(xml));if(IsDisposed||!ReferenceEquals(xml,spreadsheetXml))return;
    preview=data;for(var i=0;i<data.ColumnCount;i++)grid.Columns.Add(new DataGridViewTextBoxColumn(){Name="cell"+i,Width=i==0?160:i==1?80:140,SortMode=DataGridViewColumnSortMode.NotSortable});
    grid.RowCount=data.Rows.Length;grid.Visible=true;QueueFitWindow();
   }catch{if(!IsDisposed&&ReferenceEquals(xml,spreadsheetXml))status.Text="エビデンスのプレビューを表示できませんでした。コピー用データは保持しています。";}
@@ -135,14 +138,16 @@ class MainForm:Form {
  void RefreshTargets(){refreshingTargets=true;trackedList.Items.Clear();trackedList.Items.AddRange(targets.ToArray());ResizeTargets();refreshingTargets=false;}
  // 一覧は最大8行まで伸ばす。それ以上はスクロールし、少数のときも固定高の空白を残さない。
  void ResizeTargets(){trackedList.HorizontalExtent=trackedList.Items.Cast<object>().Select(t=>TextRenderer.MeasureText(t.ToString(),trackedList.Font).Width+8).DefaultIfEmpty(0).Max();trackedList.Height=Math.Max(1,Math.Min(8,trackedList.Items.Count))*trackedList.ItemHeight+4+(trackedList.HorizontalExtent>trackedList.ClientSize.Width?SystemInformation.HorizontalScrollBarHeight:0);QueueFitWindow();}
- void ClearCaptured(){for(var i=0;i<targets.Count;i++)targets[i]=targets[i] with{PgBefore=null,SqlBefore=null,Counts=""};spreadsheetXml=null;results=[];RefreshTargets();}
+ void ClearCaptured(){for(var i=0;i<targets.Count;i++)targets[i]=targets[i] with{PgBefore=null,SqlBefore=null,Counts=""};spreadsheetXml=null;results=[];RefreshTargets();RefreshResults();}
+ // 空の取得列は全列を意味する。明示した場合だけ両DBの識別列を補う。
+ static string[]? Projection(string[]? columns,TableSpec pg,TableSpec sql)=>columns is {Length:>0}
+  ?columns.Concat(pg.Keys).Concat(sql.Keys).Distinct(StringComparer.OrdinalIgnoreCase).ToArray():columns;
  TrackedTable BuildTarget(){
  if(table.SelectedItem is not CommonTable selected||availableColumns.Length==0)throw new InvalidOperationException("テーブルを選択してください。");
  string[] Split(string text)=>text.Split(',',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries);
- var rows=filterRows.Controls.OfType<FilterRow>().Where(r=>r.Condition!=null).ToArray();var filters=rows.Select(r=>r.Condition!).ToArray();var joins=rows.Skip(1).Select(r=>r.Join.Text).ToArray();
- var (p,s)=selected.AutomaticSpecs(Split(ignore.Text));var columns=Split(selectedColumns.Text);
- // 両DBの識別列を取得に含める。対応列はCreateSelectCommandも自動追加する。
- if(columns.Length>0)columns=columns.Concat(p.Keys).Concat(s.Keys).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+ var rows=filterRows.Controls.OfType<FilterRow>().Select(r=>(r.Condition,r.Join.Text)).Where(r=>r.Condition!=null).ToArray();
+ var filters=rows.Select(r=>r.Condition!).ToArray();var joins=rows.Skip(1).Select(r=>r.Text).ToArray();
+ var (p,s)=selected.AutomaticSpecs(Split(ignore.Text));var columns=Projection(Split(selectedColumns.Text),p,s);
  p=p with{Columns=columns,Filters=filters,FilterJoins=joins,Definition=pgColumns};s=s with{Columns=columns,Filters=filters,FilterJoins=joins,Definition=sqlColumns};
  return new(p.WithAutomaticMetadata(s),s.WithAutomaticMetadata(p));
  }
@@ -153,21 +158,21 @@ class MainForm:Form {
  pgColumns=target.PgSpec.Definition??[];sqlColumns=target.SqlSpec.Definition??[];availableColumns=TableCatalog.CommonColumns(pgColumns,sqlColumns);
  selectedColumns.Text=string.Join(", ",target.PgSpec.Columns??[]);ignore.Text=string.Join(", ",target.PgSpec.Ignored);
  filterRows.Controls.Clear();var conditions=target.PgSpec.Conditions;
- for(var i=0;i<conditions.Length;i++){AddFilterRow();var row=(FilterRow)filterRows.Controls[^1];row.Restore(new(conditions[i],i==0?"AND":target.PgSpec.JoinBefore(i)));row.BindColumns(SearchColumns());}
+ for(var i=0;i<conditions.Length;i++){var row=AddFilterRow();row.Restore(new(conditions[i],i==0?"AND":target.PgSpec.JoinBefore(i)));row.BindColumns(SearchColumns());}
  if(conditions.Length==0)AddFilterRow();ResizeFilterRows();if(target.Counts.Length>0)rowCounts.Text=target.PgSpec.Name+" / "+target.Counts;
  UpdateTableSelection();
  }
  TrackedTable AutomaticTarget(TrackedTable target) {
  var common=allTables.SingleOrDefault(t=>string.Equals(t.Postgres.Name,target.PgSpec.Name,StringComparison.OrdinalIgnoreCase))??throw new InvalidOperationException("テーブル一覧を再読込してください。");
  var (p,s)=common.AutomaticSpecs(target.PgSpec.Ignored);
- TableSpec Inputs(TableSpec automatic,TableSpec previous)=>automatic with{Columns=previous.Columns is {Length:>0}?previous.Columns.Concat(p.Keys).Concat(s.Keys).Distinct(StringComparer.OrdinalIgnoreCase).ToArray():previous.Columns,
+ TableSpec Inputs(TableSpec automatic,TableSpec previous)=>automatic with{Columns=Projection(previous.Columns,p,s),
   Filters=previous.Conditions,FilterJoins=previous.FilterJoins,FilterJoin=previous.FilterJoin,Definition=previous.Definition};
  p=Inputs(p,target.PgSpec);s=Inputs(s,target.SqlSpec);p=p.WithAutomaticMetadata(s);s=s.WithAutomaticMetadata(p);
  // 旧設定の業務キー・判定除外を新しい比較へ持ち込まない。取得値と保存済みエビデンスは保持する。
  return target with{PgSpec=p,SqlSpec=s,PgBefore=target.PgBefore is {} pb?pb with{Keyless=p.Keys.Length==0}:null,SqlBefore=target.SqlBefore is {} sb?sb with{Keyless=s.Keys.Length==0}:null};
  }
  async Task CaptureBefore(){
- if(targets.Count==0)targets.Add(BuildTarget());ClearCaptured();RefreshResults();
+ if(targets.Count==0)targets.Add(BuildTarget());ClearCaptured();
  var captured=new List<TrackedTable>();var token=execution!.Token;
  // 全テーブルが成功してから基準を差し替える。途中で失敗した一部データを比較に使用しない。
  foreach(var saved in targets){
@@ -183,21 +188,21 @@ class MainForm:Form {
  }
  async Task CaptureAfter(){
  if(!HasBaseline)throw new InvalidOperationException("操作前を取得してください。");
- var token=execution!.Token;spreadsheetXml=null;results=[];RefreshResults();var summaries=new List<ResultSummary>();var tables=new List<string>();var completed=new List<TrackedTable>();
+ var token=execution!.Token;spreadsheetXml=null;results=[];RefreshResults();using var book=new EvidenceWorkbook();var completed=new List<TrackedTable>();
  foreach(var saved in targets){
  var target=AutomaticTarget(saved);
  var p=target.PgSpec;var s=target.SqlSpec;var pb=target.PgBefore!;var sb=target.SqlBefore!;
  var counts=await CheckCounts(p,s,token);var (pa,sa)=await CaptureWithProgress(p,s,pb,sb,"操作後",counts,token);status.Text=p.Name+" / 変更行を解析中…";
- var output=await Task.Run(()=>{var changes=Engine.Compare(pb,pa,sb,sa,p,token);return(Changes:changes,Xml:Engine.Render(pb.Columns,changes,p,pb,pa,sb,sa,true,token).SpreadsheetXml);});
- tables.Add(output.Xml);summaries.AddRange(output.Changes.Select(e=>new ResultSummary(e.Key,e.Pg.Operation,e.Sql.Operation,string.Join(", ",e.Pg.Changed.Union(e.Sql.Changed).Select(i=>pb.Columns[i])),e.Match?"一致":"不一致",p.Name)));
+ await Task.Run(()=>book.Add(pb,pa,sb,sa,p,token),token);
  completed.Add(target with{Counts=$"PG 前 {pb.Rows.Count:N0}件 → 後 {pa.Rows.Count:N0}件 / SQL Server 前 {sb.Rows.Count:N0}件 → 後 {sa.Rows.Count:N0}件"});
  }
- spreadsheetXml=await Task.Run(()=>Engine.CombineSpreadsheetXml(tables,token));results=summaries.ToArray();targets.Clear();targets.AddRange(completed);RefreshTargets();RefreshResults();
+ var output=await Task.Run(()=>book.Finish(token),token);
+ targets.Clear();targets.AddRange(completed);RefreshTargets();ShowWorkbook(output);
  rowCounts.Text=string.Join(Environment.NewLine,targets.Select(t=>t.PgSpec.Name+" / "+t.Counts));status.Text=$"{targets.Count}テーブル / 変更行 {results.Length}件 / 不一致 {results.Count(r=>r.判定=="不一致")}件。コピー後、Excelに貼り付けてください。";
  }
- void AddFilterRow() {
+ FilterRow AddFilterRow() {
  var row=new FilterRow();row.BindColumns(SearchColumns());row.Remove.Click+=(_,_)=>{filterRows.Controls.Remove(row);row.Dispose();if(filterRows.Controls.Count==0)AddFilterRow();ResizeFilterRows();};
- filterRows.Controls.Add(row);ResizeFilterRows();
+ filterRows.Controls.Add(row);ResizeFilterRows();return row;
  }
  void ResizeFilterRows() {
  var rows=filterRows.Controls.OfType<FilterRow>().ToArray();for(var i=0;i<rows.Length;i++)rows[i].Join.Visible=i>0;
@@ -237,7 +242,7 @@ class MainForm:Form {
  sqlColumns=await TableCatalog.ReadColumns(false,sqlConnection,selected.SqlServer.Name,execution.Token);
  availableColumns=TableCatalog.CommonColumns(pgColumns,sqlColumns);
  foreach(var input in new[]{selectedColumns,ignore})input.Text=string.Join(", ",input.Text.Split(',',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries).Where(n=>availableColumns.Any(c=>string.Equals(c.Name,n,StringComparison.OrdinalIgnoreCase))));
- foreach(var row in filterRows.Controls.OfType<FilterRow>())row.BindColumns(SearchColumns());
+ var searchable=SearchColumns();foreach(var row in filterRows.Controls.OfType<FilterRow>())row.BindColumns(searchable);
 
  status.Text=$"列定義を取得しました。共通列 {availableColumns.Length}列。列を選択できます。";
  });
@@ -245,7 +250,7 @@ class MainForm:Form {
  }
  async Task LoadTables(bool preserve=false) {
  if(execution!=null||string.IsNullOrEmpty(pgConnection))return;
- if(!preserve){ClearCaptured();grid.DataSource=null;grid.Visible=false;}
+ if(!preserve)ClearCaptured();
  await Execute(async()=>{
  var previousSelection=selectedTable;table.Items.Clear();
  var token=execution!.Token;
@@ -282,7 +287,7 @@ class MainForm:Form {
  if(execution!=null)return;execution=new CancellationTokenSource();trackedList.Enabled=false;
  before.Enabled=after.Enabled=copy.Enabled=false;foreach(Control c in before.Parent!.Controls)c.Enabled=false;cancel.Enabled=true;foreach(var c in settings)c.Enabled=false;
  try{await action();}
- catch(OperationCanceledException){ClearCaptured();grid.DataSource=null;grid.Visible=false;status.Text="中断しました。条件を調整し、操作前から取得してください。";}
+ catch(OperationCanceledException){ClearCaptured();status.Text="中断しました。条件を調整し、操作前から取得してください。";}
  catch(FormatException){spreadsheetXml=null;status.Text="検索値を列の型へ変換できません。数値・日時・GUIDなどの入力形式を確認してください。";MessageBox.Show(status.Text,"検索条件エラー");}
  catch(OverflowException){spreadsheetXml=null;status.Text="検索値が列の型で扱える数値の範囲を超えています。";MessageBox.Show(status.Text,"検索条件エラー");}
  catch(ComparisonConfigurationException e){spreadsheetXml=null;status.Text=e.Message;MessageBox.Show(status.Text,"比較エラー");}
@@ -353,20 +358,18 @@ class SearchColumnCombo:ComboBox {
 
 // 候補はDB定義から渡す。フィルターで一時的に隠れたチェックも保持し、検索のたびに選択を失わない。
 static class ElementPicker {
- public static string[]? Choose(IWin32Window owner,string title,string[] names,string[] selected,bool multiple=true) {
+ public static string[]? Choose(IWin32Window owner,string title,string[] names,string[] selected) {
  using var dialog=new Form(){Text=title,Width=620,Height=460,StartPosition=FormStartPosition.CenterParent,MinimizeBox=false,MaximizeBox=false};
  var search=new TextBox(){Dock=DockStyle.Top,PlaceholderText="列名で絞り込み"};
- var list=new ListView(){Dock=DockStyle.Fill,View=View.List,CheckBoxes=multiple,MultiSelect=false,HideSelection=false};
+ var list=new ListView(){Dock=DockStyle.Fill,View=View.List,CheckBoxes=true,MultiSelect=false,HideSelection=false};
  var chosen=selected.Where(n=>names.Contains(n,StringComparer.OrdinalIgnoreCase)).ToHashSet(StringComparer.OrdinalIgnoreCase);bool loading=false;
  void Refresh(){loading=true;list.BeginUpdate();list.Items.Clear();foreach(var name in names.Where(n=>n.Contains(search.Text,StringComparison.OrdinalIgnoreCase)))list.Items.Add(new ListViewItem(name){Checked=chosen.Contains(name)});list.EndUpdate();loading=false;}
  list.ItemChecked+=(_,e)=>{if(loading)return;if(e.Item.Checked)chosen.Add(e.Item.Text);else chosen.Remove(e.Item.Text);};
  search.TextChanged+=(_,_)=>Refresh();
  var buttons=new FlowLayoutPanel(){Dock=DockStyle.Bottom,Height=38,FlowDirection=FlowDirection.RightToLeft};
- var ok=new Button(){Text="決定",AutoSize=true};var cancel=new Button(){Text="キャンセル",AutoSize=true,DialogResult=DialogResult.Cancel};
- ok.Click+=(_,_)=>{if(!multiple){if(list.SelectedItems.Count==0)return;chosen.Clear();chosen.Add(list.SelectedItems[0].Text);}dialog.DialogResult=DialogResult.OK;};
- if(!multiple)list.DoubleClick+=(_,_)=>ok.PerformClick();
+ var ok=new Button(){Text="決定",AutoSize=true,DialogResult=DialogResult.OK};var cancel=new Button(){Text="キャンセル",AutoSize=true,DialogResult=DialogResult.Cancel};
  buttons.Controls.AddRange(new Control[]{cancel,ok});
- if(multiple){var clear=new Button(){Text="選択解除",AutoSize=true};clear.Click+=(_,_)=>{chosen.Clear();Refresh();};var all=new Button(){Text="表示列を選択",AutoSize=true};all.Click+=(_,_)=>{foreach(ListViewItem item in list.Items)chosen.Add(item.Text);Refresh();};buttons.Controls.AddRange(new Control[]{clear,all});}
+ var clear=new Button(){Text="選択解除",AutoSize=true};clear.Click+=(_,_)=>{chosen.Clear();Refresh();};var all=new Button(){Text="表示列を選択",AutoSize=true};all.Click+=(_,_)=>{foreach(ListViewItem item in list.Items)chosen.Add(item.Text);Refresh();};buttons.Controls.AddRange(new Control[]{clear,all});
  dialog.Controls.Add(list);dialog.Controls.Add(search);dialog.Controls.Add(buttons);dialog.AcceptButton=ok;dialog.CancelButton=cancel;Refresh();
  return dialog.ShowDialog(owner)==DialogResult.OK?names.Where(chosen.Contains).ToArray():null;
  }

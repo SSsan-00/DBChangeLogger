@@ -1,4 +1,61 @@
-# 2026-10-08 パフォーマンス改善
+# 比較・出力ベンチマーク
+
+## 2026-12-21　操作前後のエビデンスとプレビュー
+
+Windows x64 10.0.22000、論理CPU 4、SDK 9.0.313、.NET 9.0.15、Release。基準 A は `78080149d9ff570d6876e9ef516d4f223db19e81`、B は今回の作業差分。[測定値と署名](BENCHMARK-QUALITY.json) と [履歴・不変条件の監査](QUALITY-AUDIT.md) を参照。
+
+**自動比較開始からコピー用XML、サマリー、全行のプレビューデータ完成まで**の中央値は11.37秒から1.96秒へ短縮（5.79倍）。100倍には届かなかった。同じ出力を作るため、従来は単表でもXML化後に全行を読み直して連結し、さらに表示用に再解析していた。新規作成時は1冊のXmlWriterに順次書きながら同じセルを表示用にも保持する。セルの開始・終了タグだけを固定し、値は引き続きWriteStringを通す。保存済みXMLは従来のReadPreviewで読む。
+
+| 測定区間 | A 中央値 ms | B 中央値 ms | A / B | 累積割当バイト A → B |
+|---|---:|---:|---:|---:|
+| sparse-compare 比較＋JSON | 455.20 | 413.05 | 1.10 | 752,752 → 752,816 |
+| wide-compare 比較＋JSON | 155.58 | 153.00 | 1.02 | 22,698,200 → 22,698,264 |
+| wide-export 単表XML | 2,155.28 | 1,129.67 | 1.91 | 486,631,824 → 485,097,704 |
+| wide-preview 作成済みXMLの読込 | 2,831.97 | 2,917.16 | 0.97 | 276,008,888 → 276,008,888 |
+| wide-workflow 自動比較から表示用データまで | 11,367.56 | 1,961.82 | 5.79 | 1,472,679,168 → 555,509,096 |
+| wide-save 合成セッションの保存 | 1,166.98 | 1,120.62 | 1.04 | 97,656 → 97,656 |
+
+| 連続した実行順 | wide-workflow A ms | B ms | A / B |
+|---|---:|---:|---:|
+| B2 → A2 | 10,801.73 | 1,961.82 | 5.51 |
+| A3 → B3 | 11,367.56 | 1,774.83 | 6.40 |
+| B4 → A4 | 13,084.05 | 2,462.35 | 5.31 |
+
+- 各プロセスの各区間を1回ウォームアップ後、毎回GCを行って3回測定。表はその中央値をさらに3組で集計した中央値とその比。割当量はGC.GetTotalAllocatedBytesの差で、ピーク常駐量は未測定。wide-workflowで累積割当量が62.28%減った。出力文字列・全プレビュー・取得済みデータは引き続きRAMに保持する。
+- 最初に無変更のAで既存MSTestを実施。単表出力2,252 ms、読込3,596 ms、比較＋JSON 151 ms。拡張後の予備測定A1/B1は13,488 / 1,696 ms。A1の途中にビルドが重なったため予備扱いとし、以降は両方ビルド済みの状態で順次測定。JSONには予備データも収録した。比較・保存は組ごとの優劣が一定せず、既存XMLの読込は中央値で約3%遅かった。これらの改善は主張しない。
+- sparse は30万行×16列、1,000行ごとに更新。wide は1,000行×300列、全行のID以外を更新。DB間は同じ合成辞書を共有し、前後の配列は別。単独区間は従来の主キー比較、wide-workflow はAutoMatch、IDは整数、他は文字列の定義を使用。前後・両DB合計4,000データ行。旧経路はCompare、Render、サマリー、CombineSpreadsheetXml、ReadPreviewを順次実行。新経路はEvidenceWorkbook.AddとFinish。行を生成する費用も含む。個別区間の合計ではない。
+- **対象外**は合成入力の生成、実DB接続・メタデータ・COUNT・転送・取得・正規化、UIのタスク切替・グリッド描画、クリップボード・Excel貼付・xlsx保存。wide-workflow にセッション保存・復元は含まない。wide-save は別に保存だけを測定し、結果サマリーは空。実際の画面では保存とプレビューが重なる場合があり、アプリ全体の所要時間や実DB性能を示さない。複数表は回帰テストで検証し、速度は単表で測った。
+- 計時外に毎回、比較JSON、XML、全プレビューのJSON（空行、順序、文字、色、最大列数）、サマリーを区間ごとに照合した。デモ4ケースはHTML・テキスト・XMLを照合。保存の署名はファイル長のみで復元の正しさはSessionStoreTestsで検査。従来の抜粋署名に代えて全プレビューを検査し、区間も追加したため、基準レポートは必ず同じ拡張版テストで採取する。
+
+### 再測定（Windows PowerShell 7、.NET 9）
+
+新しい作業用ディレクトリへ元コミットを展開し、計測用のテストファイルだけを共通化する。DB・Excel関連の環境変数は不要。下記は本測定3組を再現する例。今回の実測では予備のA1を全実行の照合先とした。
+
+```powershell
+$out = Join-Path $PWD ('artifacts/paired-' + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $out,"$out/tmp" -Force | Out-Null
+$env:TEMP = $env:TMP = "$out/tmp"
+git archive 7808014 --output="$out/base.zip"
+Expand-Archive "$out/base.zip" "$out/base"
+Copy-Item Tests/LargeTableTests.cs "$out/base/Tests/"
+$a = "$out/base/Tests/Tests.csproj"
+$b = "$PWD/Tests/Tests.csproj"
+dotnet build $a -c Release -p:DefineConstants=DBCL_BASELINE
+if ($LASTEXITCODE) { throw 'baseline build' }
+dotnet build $b -c Release
+if ($LASTEXITCODE) { throw 'candidate build' }
+$env:EVIDENCE_TUNING_BASELINE = $null
+foreach ($id in 'b2','a2','a3','b3','b4','a4') {
+    $project = if ($id.StartsWith('a')) { $a } else { $b }
+    $env:EVIDENCE_TUNING_REPORT = "$out/$id.json"
+    dotnet test $project -c Release --no-build --filter FullyQualifiedName~MeasureCurrentComparisonAndWideExport
+    if ($LASTEXITCODE) { throw $id }
+    $env:EVIDENCE_TUNING_BASELINE = "$out/b2.json"
+}
+$env:EVIDENCE_TUNING_BASELINE = $env:EVIDENCE_TUNING_REPORT = $null
+```
+
+## 2026-10-08 パフォーマンス改善
 
 変更前は c0ae7eb の比較・出力処理。変更後は本書と同じ作業差分です。
 判定条件・変更行の選別・並び順・色・文字列型・NULL/空文字/行なし表示は変更しません。

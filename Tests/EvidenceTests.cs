@@ -345,7 +345,7 @@ public sealed class EvidenceTests
     }
     static readonly XNamespace ss="urn:schemas-microsoft-com:office:spreadsheet";
     static XElement[] Rows(Snapshot pb,Snapshot pa,Snapshot sb,Snapshot sa,TableSpec spec)=>AfterRows(XDocument.Parse(Engine.Render(pb.Columns,Engine.Compare(pb,pa,sb,sa,spec),spec,pb,pa,sb,sa).SpreadsheetXml));
-    static XElement[] AfterRows(XDocument xml) {
+    internal static XElement[] AfterRows(XDocument xml) {
         var rows=xml.Descendants(ss+"Row").ToArray();var before=false;
         return rows.Where(r=>{var value=r.Element(ss+"Cell")?.Element(ss+"Data")?.Value;if(value=="操作前"){before=true;return false;}if(value=="操作後"){before=false;return false;}return !before&&r.HasElements;}).ToArray();
     }
