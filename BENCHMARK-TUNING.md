@@ -1,5 +1,38 @@
 # 比較・出力ベンチマーク
 
+## 2026-12-22　保存XMLからの復元（ea5a41d → 第1段階）
+
+Windows x64、SDK 9.0.313、.NET 9.0.15、Release。A は元の Core、B は ReadPreview の変更のみ。XmlReader と設定、Data 読取、Style 部分木と出力側を維持。ノードの種類と名前は一度取得し、行バッファは ToArray で確定後に再利用。直前と同じ StyleID の辞書検索を省き、Style が現れると再検索する。
+
+一時コンソール artifacts/bench（net9.0、Core 参照）で Tests/LargeTableTests.cs の MeasureCurrentComparisonAndWideExport の wide だけを使用。各版で `dotnet build artifacts/bench -c Release --no-restore` 後、出力ディレクトリを artifacts/A、B にコピー。下記は実行順。1組目はプロセスが一部重複した予備値。2・3組目は順次実行したが、ビルドや他の検査と負荷が重なった。
+
+```powershell
+$env:DOTNET_TieredCompilation='0'
+foreach($id in 'A1','B1','B2','A2','A3','B3'){ dotnet "artifacts/$($id[0])/bench.dll" }
+```
+
+各DB同一入力、1,000行×300列、全行更新。Compare と Render(...,true) は計時外。既存の MeasureResult と同様に1回予熱、各回 GC.Collect / WaitForPendingFinalizers / Collect 後、Engine.ReadPreview(xml) だけを Stopwatch と GC.GetTotalAllocatedBytes(true) の差で測定。毎回、予熱時の PreviewSignature と照合。全プロセスで UTF-8 XML と全プレビューJSONの SHA-256 は順に `EC83F07EA73799E8D53195BCFAF3D08EB6DAEC72AD0B2B27CC24FDEFBF3D49C6`、`D40B54262DC0DA5CF3B14A76B8AD4207D570397FB35EB1CDE9871069722F966B`。
+
+|順|ms（3回）|累積割当 B（同順）|
+|---|---|---|
+|A1|10152.49, 27106.72, 18966.02|276009664, 276017216, 276019712|
+|B1|12333.49, 11073.74, 12205.31|242456728, 242467392, 242465544|
+|B2|6365.01, 14856.30, 7476.05|242458520, 242475032, 242468784|
+|A2|11284.94, 17026.63, 8206.09|276007616, 276009464, 276015600|
+|A3|15240.04, 19748.67, 25830.02|276013912, 276022520, 276020072|
+|B3|29393.66, 34945.74, 38656.98|242460712, 242463672, 242473984|
+
+中央値は A2 → B2 で 11.28 → 7.48 秒、A3 → B3 で 19.75 → 34.95 秒。前回の2～3秒は再現せず、短縮は確認できない。全組で約33.55 MB（12.2%）の割当削減を確認し採用。ピークメモリ、ディスク読込、DB、画面表示の測定ではない。
+
+追加測定では、150行×300列の合成 SpreadsheetML を用い、同じ Release プロセス内で A と最終版を別の AssemblyLoadContext にロードした。段階コンパイル無効、各版1回予熱、A/B と B/A を交互に各8回。毎回同じ XML を読み、全セルの値・色・行境界の署名が一致。計時は ReadPreview のみ。割当はスレッドの累積値。
+
+| スタイル配置 | 中央値 A → 最終版 | 割当中央値 A → 最終版 |
+|---|---:|---:|
+| 同じ色が行内で続く | 210.13 → 149.75 ms | 6,685,096 → 5,435,880 B |
+| 色がセルごとに交互 | 194.23 → 162.13 ms | 6,685,096 → 5,435,880 B |
+
+追加測定では16〜29%短縮と18.7%の割当削減。大きい入力の安定した短縮や画面表示までの速さは確認できていない。
+
 ## 2026-12-21　操作前後のエビデンスとプレビュー
 
 Windows x64 10.0.22000、論理CPU 4、SDK 9.0.313、.NET 9.0.15、Release。基準 A は `78080149d9ff570d6876e9ef516d4f223db19e81`、B は今回の作業差分。[測定値と署名](BENCHMARK-QUALITY.json) と [履歴・不変条件の監査](QUALITY-AUDIT.md) を参照。

@@ -113,9 +113,9 @@ public static class Engine {
   foreach(var (key,row) in remainingBefore.Skip(updates)){token.ThrowIfCancellationRequested();changes.Add(new("before:"+key,"削除",row,null,active,updates>0));}
   return(changes.ToArray(),bestIndex<0?null:before.Columns[beforeMap?[bestIndex]??bestIndex]);
  }
+ static string?[] MatchRow(Change c)=>c.After??c.Before!;
  static int[] SortKeys(Change[] pg,Change[] sql,int[] active,int[] preferred,CancellationToken token) {
   if(pg.Length<=1&&sql.Length<=1)return [];
-  string?[] Row(Change c)=>c.After??c.Before!;
   var total=pg.Length+sql.Length;
   var ranked=active.Select(index=>{
    token.ThrowIfCancellationRequested();
@@ -124,7 +124,7 @@ public static class Engine {
     var counts=new Dictionary<string,int>(StringComparer.Ordinal);
     foreach(var c in changes) {
      token.ThrowIfCancellationRequested();
-     if(Row(c)[index] is {} v)counts[v]=counts.GetValueOrDefault(v)+1;
+     if(MatchRow(c)[index] is {} v)counts[v]=counts.GetValueOrDefault(v)+1;
      if(c.Before!=null&&c.After!=null){known++;if(c.Before[index]==c.After[index])unchanged++;}
     }
     return counts;
@@ -134,7 +134,7 @@ public static class Engine {
     Overlap=p.Sum(pair=>Math.Min(pair.Value,s.GetValueOrDefault(pair.Key))),NonNull=p.Values.Sum()+s.Values.Sum(),Distinct=p.Count+s.Count};
   }).OrderByDescending(c=>c.Preferred).ThenByDescending(c=>c.Unchanged).ThenByDescending(c=>c.Overlap).ThenByDescending(c=>c.NonNull).ThenByDescending(c=>c.Distinct).ThenBy(c=>c.Index).ToArray();
   var keys=new List<int>();
-  int Distinct(Change[] changes,int[] indexes){var seen=new HashSet<string?[]>(new RowKeyComparer(indexes));foreach(var c in changes){token.ThrowIfCancellationRequested();seen.Add(Row(c));}return seen.Count;}
+  int Distinct(Change[] changes,int[] indexes){var seen=new HashSet<string?[]>(new RowKeyComparer(indexes));foreach(var c in changes){token.ThrowIfCancellationRequested();seen.Add(MatchRow(c));}return seen.Count;}
   // 空のキーでは、空でないDBごとに1グループ。
   var distinct=Math.Min(pg.Length,1)+Math.Min(sql.Length,1);
   // ponytail: 変更行だけを貪欲に調べる。最小の複合キーの総当たり探索は行わず、同値なら全取得値で順番を固定する。
@@ -314,7 +314,7 @@ public static class Engine {
  if(automatic) {
  // 推定は変更行だけで行う。主キー・日時の差を対応付けから外しても、最終判定では必ず比較する。
  var excluded=AutomaticMatchingExcluded(spec).ToHashSet(StringComparer.OrdinalIgnoreCase);
- var stable=active.Where(i=>!excluded.Contains(columns[i])&&!comparisonIgnored.Contains(columns[i])).ToArray();
+ var stable=judged.Where(i=>!excluded.Contains(columns[i])).ToArray();
  var pk=KeylessChanges(pb,pa,null,pgAfter,active,stable,cancellationToken);
  var sk=KeylessChanges(sb,sa,sqlBefore,sqlAfter,active,stable,cancellationToken);
  // 推定した文字列の業務識別列はDB間の照合にも使う。採番候補となる数値・GUIDだけを照合材料から外す。
@@ -325,7 +325,7 @@ public static class Engine {
  var sort=SortKeys(p,s,active,stable,cancellationToken);var sortNames=sort.Select(i=>columns[i]).ToArray();
  if(p.Length>1||s.Length>1) {
  var definitions=columns.Select(n=>(spec.Definition??[]).FirstOrDefault(c=>string.Equals(c.Name,n,StringComparison.OrdinalIgnoreCase))).ToArray();
- int CompareRows(Change a,Change b){cancellationToken.ThrowIfCancellationRequested();var ar=a.After??a.Before!;var br=b.After??b.Before!;
+ int CompareRows(Change a,Change b){cancellationToken.ThrowIfCancellationRequested();var ar=MatchRow(a);var br=MatchRow(b);
   foreach(var i in sort){var value=CompareSortValue(ar[i],br[i],definitions[i]);if(value!=0)return value;}
   // 同じソート値なら操作種別、全取得値で固定する。DBの返却順・内部の行番号は照合に使わない。
   var op=StringComparer.Ordinal.Compare(a.Operation,b.Operation);if(op!=0)return op;
@@ -342,7 +342,7 @@ public static class Engine {
  var groups=new Dictionary<string,List<Change>>(StringComparer.Ordinal);
  foreach(var key in keys) {
  cancellationToken.ThrowIfCancellationRequested();var change=get(key);
- var values=change.After??change.Before!;var matchingKey=System.Text.Json.JsonSerializer.Serialize(matchIndexes.Select(i=>values[i]).ToArray());
+ var values=MatchRow(change);var matchingKey=System.Text.Json.JsonSerializer.Serialize(matchIndexes.Select(i=>values[i]).ToArray());
  if(!groups.TryGetValue(matchingKey,out var list))groups.Add(matchingKey,list=[]);list.Add(change);
  }return groups;
  }
@@ -375,26 +375,30 @@ public static class Engine {
   var rows=new List<PreviewCell[]>();var colors=new Dictionary<string,string>(StringComparer.Ordinal);var columns=0;
   using var reader=XmlReader.Create(new StringReader(spreadsheetXml),new XmlReaderSettings{DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null});
   const string ns=EvidenceWorkbook.Namespace;
-  List<PreviewCell>? cells=null;var color="#ffffff";var value="";
+  var cells=new List<PreviewCell>();var inRow=false;
+  string? lastStyle=null;var color="#ffffff";var value="";
   // セルごとのReadSubtreeは大量の一時オブジェクトを作るため、同じReaderで終端まで走査する。
   while(!reader.EOF) {
-   if(reader.NamespaceURI==ns&&reader.NodeType==XmlNodeType.Element&&reader.LocalName=="Style") {
+   if(reader.NamespaceURI!=ns){reader.Read();continue;}
+   var name=reader.LocalName;var type=reader.NodeType;
+   if(type==XmlNodeType.Element&&name=="Style") {
+    lastStyle=null; // 同じIDの再定義も次のセルから反映する。
     var id=reader.GetAttribute("ID",ns);using var style=reader.ReadSubtree();
     while(style.Read())if(style.NodeType==XmlNodeType.Element&&style.LocalName=="Interior"&&id!=null)colors[id]=style.GetAttribute("Color",ns)??"#ffffff";
-   }else if(reader.NamespaceURI==ns) {
-    if(reader.NodeType==XmlNodeType.Element&&reader.LocalName=="Row") {
-     cells=new();if(reader.IsEmptyElement){rows.Add([]);cells=null;}
-    }else if(cells!=null) {
-     if(reader.NodeType==XmlNodeType.Element&&reader.LocalName=="Cell") {
-      color=colors.GetValueOrDefault(reader.GetAttribute("StyleID",ns)??"","#ffffff");value="";
+   }else if(type==XmlNodeType.Element&&name=="Row") {
+     cells.Clear();inRow=!reader.IsEmptyElement;if(!inRow)rows.Add([]);
+   }else if(inRow) {
+     if(type==XmlNodeType.Element&&name=="Cell") {
+      var styleId=reader.GetAttribute("StyleID",ns)??"";
+      if(styleId!=lastStyle){color=colors.GetValueOrDefault(styleId,"#ffffff");lastStyle=styleId;}
+      value="";
       if(reader.IsEmptyElement)cells.Add(new(value,color));
-     }else if(reader.NodeType==XmlNodeType.Element&&reader.LocalName=="Data") {
+     }else if(type==XmlNodeType.Element&&name=="Data") {
       value=reader.ReadElementContentAsString();continue;
-     }else if(reader.NodeType==XmlNodeType.EndElement&&reader.LocalName=="Cell")cells.Add(new(value,color));
-     else if(reader.NodeType==XmlNodeType.EndElement&&reader.LocalName=="Row") {
-      columns=Math.Max(columns,cells.Count);rows.Add(cells.ToArray());cells=null;
+     }else if(type==XmlNodeType.EndElement&&name=="Cell")cells.Add(new(value,color));
+     else if(type==XmlNodeType.EndElement&&name=="Row") {
+      columns=Math.Max(columns,cells.Count);rows.Add(cells.ToArray());inRow=false;
      }
-    }
    }
    reader.Read();
   }

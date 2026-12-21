@@ -1,5 +1,25 @@
 # 比較とエビデンスの回帰監査
 
+## 2026-12-22　ea5a41d からの3段階（呼出側指定 gpt-6.3-astra high）
+
+1. 保存XML読込の変更と6回のプロセス別測定は [BENCHMARK-TUNING.md](BENCHMARK-TUNING.md) の先頭参照。採用理由は累積割当の削減。
+2. 自動照合の候補は既に判定除外列を除いた judged から選ぶ。列順を保ち、ソートと業務キーの行選択（操作後、なければ操作前）を MatchRow に集約。変更検出と削除の判定は変更なし。固定署名・参照比較を含む10件成功。Engine.cs（CRLF）は 38,604 → 38,715 → 38,669 B。整理のみで46 B減、行数差0。本体全体では4行・65 B増。
+3. SavedPreviewKeepsRowBoundariesAndStyleAtEachCell は接頭辞2種×幅1・5・300。結合文字、絵文字、空白、改行、別名前空間、連続空行と空セルを検査。各セルは読取時の色を保持する。同じIDを再定義したら次のセルから新色になる。元Coreと最終版は成功。隔離コピーで Style 分岐の lastStyle=null だけを削除すると幅1、既定名前空間で最終行先頭が期待 #abcdef に対し #112233 となり失敗。
+
+一時ディレクトリはクローン内。パッケージソースを clear した offline.config と既存キャッシュで Tests、App、各一時プロジェクトを `dotnet restore <project> --configfile artifacts/offline.config -p:NuGetAudit=false`。実行例（artifacts 以下はローカル限定）。
+
+```powershell
+$env:TEMP=$env:TMP="$PWD/artifacts/tmp"
+dotnet test Tests/Tests.csproj -c Release --no-restore --filter 'FullyQualifiedName~GeneratedEvidenceTests|FullyQualifiedName~OptimizedComparisonMatchesOriginal|FullyQualifiedName~EqualRowCounts'
+dotnet test Tests/Tests.csproj -c Release --no-restore --filter 'FullyQualifiedName!~ConfigureTests&FullyQualifiedName!~RealDatabases&FullyQualifiedName!~CapturePerformanceTests&FullyQualifiedName!~ExcelArtifactTests'
+dotnet test artifacts/mut/Tests -c Release --no-restore --filter FullyQualifiedName~SavedPreviewKeepsRowBoundariesAndStyleAtEachCell
+dotnet vstest artifacts/basecheck/Tests.dll --TestCaseFilter:FullyQualifiedName~SavedPreviewKeepsRowBoundariesAndStyleAtEachCell
+dotnet build artifacts/smoke -c Release --no-restore
+foreach($flag in '--demo','--demo-multi'){dotnet artifacts/smoke/bin/Release/net9.0-windows/smoke.dll $flag}
+```
+
+通常64件成功、失敗0、任意計測4件スキップ（22秒）。旧・現行XMLの一時保存と復元、DTD拒否を含む。App の Release ビルド成功。非表示の専用デスクトップ上でSTAから DBChangeLogger.dll の EntryPoint を呼び、生成直後と RefreshResults(null) 後のXML全文、結果数1／2、仮想グリッド11×5／23×5の全値と書式イベントの背景色を単表出力の連結・再読込と照合。通常起動の自動復元、見た目、DB、設定CLI、クリップボード、Excel、配布は未検証。
+
 対象は初回公開から `7808014` までの23コミット。コミット名だけでは不具合と仕様変更を区別できないので、履歴の差分と現行の期待値を対応付けた。後で変更された仕様を古いまま固定しない。性能と測定範囲は [BENCHMARK-TUNING.md](BENCHMARK-TUNING.md) を参照。
 
 ## 2026-12-22　b7756a3 からの追加監査
