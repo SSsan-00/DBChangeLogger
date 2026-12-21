@@ -71,14 +71,20 @@ public static class Engine {
  static ComparisonConfigurationException ConfigurationError(TableSpec spec,string reason)=>new($"{spec.Name}: {reason}");
  public static string[] AutomaticMatchingExcluded(TableSpec spec)=>spec.Keys.Concat(spec.AutoMatchExcluded??[])
   .Concat((spec.Definition??[]).Where(c=>c.UnstableForMatching).Select(c=>c.Name)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
- static (Change[] Changes,string? Identity) KeylessChanges(Snapshot before,Snapshot after,int[] beforeMap,int[] afterMap,int[] active,int[] stable,CancellationToken token) {
-  var beforeAligned=beforeMap.Select((value,index)=>value==index).All(v=>v);var afterAligned=afterMap.Select((value,index)=>value==index).All(v=>v);
-  string?[] Align(string?[] row,int[] map,bool aligned)=>aligned?row:map.Select(i=>row[i]).ToArray();
-  var b=before.Rows.Select(r=>(r.Key,Row:Align(r.Value,beforeMap,beforeAligned))).ToArray();
+ // 主キーの有無にかかわらずPG操作前の列順にそろえる。並べ替え不要なら元の行を共有する。
+ static string?[] Align(string?[] row,int[]? order) {
+  if(order==null)return row;
+  var aligned=new string?[order.Length];
+  for(var i=0;i<order.Length;i++)aligned[i]=row[order[i]];
+  return aligned;
+ }
+ static (Change[]? Changes,string? Identity) KeylessChanges(Snapshot before,Snapshot after,int[]? beforeMap,int[]? afterMap,int[] active,int[] stable,CancellationToken token) {
+  if(!before.Keyless&&!after.Keyless)return default;
+  var b=before.Rows.Select(r=>(r.Key,Row:Align(r.Value,beforeMap))).ToArray();
   var counts=new Dictionary<string?[],int>(Math.Min(b.Length,1_000_000),new RowKeyComparer(active));
   foreach(var (_,row) in b){token.ThrowIfCancellationRequested();counts[row]=counts.GetValueOrDefault(row)+1;}
   var added=new List<(string Key,string?[] Row)>();
-  foreach(var (key,row) in after.Rows){token.ThrowIfCancellationRequested();var aligned=Align(row,afterMap,afterAligned);if(counts.TryGetValue(aligned,out var count)&&count>0)counts[aligned]=count-1;else added.Add((key,aligned));}
+  foreach(var (key,row) in after.Rows){token.ThrowIfCancellationRequested();var aligned=Align(row,afterMap);if(counts.TryGetValue(aligned,out var count)&&count>0)counts[aligned]=count-1;else added.Add((key,aligned));}
   var removed=new List<(string Key,string?[] Row)>();
   foreach(var item in b){token.ThrowIfCancellationRequested();if(counts[item.Row]>0){counts[item.Row]--;removed.Add(item);}}
   // 重複行は集合に潰さず件数差を残す。変更なしの行を除いてから識別列候補を調べる。
@@ -105,7 +111,7 @@ public static class Engine {
   // 不明な更新前の値は割り当てない。更新後の行だけを出力し、全対象セルを黄色にする。DB間判定は別途ソート後の値で行う。
   for(var i=0;i<remainingAfter.Length;i++){token.ThrowIfCancellationRequested();var (key,row)=remainingAfter[i];changes.Add(new("after:"+key,i<updates?"更新":"追加",null,row,active,updates>0));}
   foreach(var (key,row) in remainingBefore.Skip(updates)){token.ThrowIfCancellationRequested();changes.Add(new("before:"+key,"削除",row,null,active,updates>0));}
- return(changes.ToArray(),bestIndex<0?null:before.Columns[beforeMap[bestIndex]]);
+  return(changes.ToArray(),bestIndex<0?null:before.Columns[beforeMap?[bestIndex]??bestIndex]);
  }
  static int[] SortKeys(Change[] pg,Change[] sql,int[] active,int[] preferred,CancellationToken token) {
   if(pg.Length<=1&&sql.Length<=1)return [];
@@ -255,15 +261,28 @@ public static class Engine {
  if(before.Keyless||after.Keyless)return;
  var sameOrder=beforeMap.AsSpan().SequenceEqual(afterMap);
  var beforeActive=active.Select(i=>beforeMap[i]).ToArray();var afterActive=active.Select(i=>afterMap[i]).ToArray();
+ // 取得順は保証されない。同じキーが続く間だけ辞書検索を省く。
+ var cursor=after.Rows.GetEnumerator();
+ var inStep=ReferenceEquals(after.Rows.Comparer,StringComparer.Ordinal)||ReferenceEquals(after.Rows.Comparer,EqualityComparer<string>.Default);
+ var matched=0;
  foreach(var (key,row) in before.Rows) {
  cancellationToken.ThrowIfCancellationRequested();
- if(!after.Rows.TryGetValue(key,out var next)){changedKeys.Add(key);continue;}
+ string?[]? next;
+ if(inStep&&cursor.MoveNext()&&key==cursor.Current.Key)next=cursor.Current.Value;
+ else {
+  inStep=false;
+  if(!after.Rows.TryGetValue(key,out next)){changedKeys.Add(key);continue;}
+ }
+ matched++;
  if(businessMatching)foreach(var i in matchIndexes)if(row[beforeMap[i]]!=next[afterMap[i]])
  throw ConfigurationError(spec,"操作前後でDB間の対応列が変わっています。変更されない列を選び、操作前から取得し直してください。");
  if(sameOrder&&ReferenceEquals(row,next))continue;
  if(sameOrder){foreach(var i in beforeActive)if(row[i]!=next[i]){changedKeys.Add(key);break;}}
  else{for(var i=0;i<beforeActive.Length;i++)if(row[beforeActive[i]]!=next[afterActive[i]]){changedKeys.Add(key);break;}}
  }
+ // 同じ等値関係なら共通キーは重複しない。後の全キーを確認済みなら追加はない。
+ cancellationToken.ThrowIfCancellationRequested();
+ if(matched==after.Rows.Count&&ReferenceEquals(before.Rows.Comparer,after.Rows.Comparer))return;
  foreach(var key in after.Rows.Keys){cancellationToken.ThrowIfCancellationRequested();if(!before.Rows.ContainsKey(key))changedKeys.Add(key);}
  }
  var sqlCandidates=new HashSet<string>(StringComparer.Ordinal);
@@ -275,14 +294,12 @@ public static class Engine {
  }else{FindChanges(pb,pa,identity,pm,candidates);FindChanges(sb,sa,bm,sm,sqlCandidates);}
  var automatic=spec.AutoMatch&&!businessMatching;
  if(!businessMatching&&!automatic)candidates.UnionWith(sqlCandidates);
- var pgAfterAligned=pm.AsSpan().SequenceEqual(identity);var sqlBeforeAligned=bm.AsSpan().SequenceEqual(identity);var sqlAfterAligned=sm.AsSpan().SequenceEqual(identity);
- string?[]? AlignRow(Snapshot snapshot,string key,int[] map,bool alignedOrder) {
- if(!snapshot.Rows.TryGetValue(key,out var row))return null;
- if(alignedOrder)return row;
- var aligned=new string?[columns.Length];for(var i=0;i<aligned.Length;i++)aligned[i]=row[map[i]];return aligned;
- }
- Change Get(string key,Snapshot before,Snapshot after,int[] beforeMap,int[] afterMap,bool beforeAligned,bool afterAligned) {
- var b=AlignRow(before,key,beforeMap,beforeAligned);var a=AlignRow(after,key,afterMap,afterAligned);
+ int[]? Reorder(int[] map)=>map.AsSpan().SequenceEqual(identity)?null:map;
+ var pgAfter=Reorder(pm);var sqlBefore=Reorder(bm);var sqlAfter=Reorder(sm);
+ static string?[]? Row(Snapshot snapshot,string key,int[]? order)=>snapshot.Rows.TryGetValue(key,out var row)?Align(row,order):null;
+ Change Pg(string key)=>Get(key,Row(pb,key,null),Row(pa,key,pgAfter));
+ Change Sql(string key)=>Get(key,Row(sb,key,sqlBefore),Row(sa,key,sqlAfter));
+ Change Get(string key,string?[]? b,string?[]? a) {
  var changed=active.Where(i=>b==null||a==null||b[i]!=a[i]).ToArray();
  return new(key,b==null?(a==null?"変更なし":"追加"):a==null?"削除":changed.Length>0?"更新":"変更なし",b,a,changed);
  }
@@ -298,14 +315,13 @@ public static class Engine {
  // 推定は変更行だけで行う。主キー・日時の差を対応付けから外しても、最終判定では必ず比較する。
  var excluded=AutomaticMatchingExcluded(spec).ToHashSet(StringComparer.OrdinalIgnoreCase);
  var stable=active.Where(i=>!excluded.Contains(columns[i])&&!comparisonIgnored.Contains(columns[i])).ToArray();
- var pgKeyless=pb.Keyless||pa.Keyless;var sqlKeyless=sb.Keyless||sa.Keyless;
- var pk=pgKeyless?KeylessChanges(pb,pa,identity,pm,active,stable,cancellationToken):(Changes:Array.Empty<Change>(),Identity:(string?)null);
- var sk=sqlKeyless?KeylessChanges(sb,sa,bm,sm,active,stable,cancellationToken):(Changes:Array.Empty<Change>(),Identity:(string?)null);
+ var pk=KeylessChanges(pb,pa,null,pgAfter,active,stable,cancellationToken);
+ var sk=KeylessChanges(sb,sa,sqlBefore,sqlAfter,active,stable,cancellationToken);
  // 推定した文字列の業務識別列はDB間の照合にも使う。採番候補となる数値・GUIDだけを照合材料から外す。
  var inferred=new[]{pk.Identity,sk.Identity}.Where(n=>n!=null&&(spec.Definition??[]).Any(c=>string.Equals(c.Name,n,StringComparison.OrdinalIgnoreCase)&&(c.Numeric||c.ValueType=="Guid"))).Cast<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
  stable=stable.Where(i=>!inferred.Contains(columns[i],StringComparer.OrdinalIgnoreCase)).ToArray();
- var p=pgKeyless?pk.Changes:candidates.Order(StringComparer.Ordinal).Select(k=>Get(k,pb,pa,identity,pm,true,pgAfterAligned)).ToArray();
- var s=sqlKeyless?sk.Changes:sqlCandidates.Order(StringComparer.Ordinal).Select(k=>Get(k,sb,sa,bm,sm,sqlBeforeAligned,sqlAfterAligned)).ToArray();
+ var p=pk.Changes??candidates.Order(StringComparer.Ordinal).Select(Pg).ToArray();
+ var s=sk.Changes??sqlCandidates.Order(StringComparer.Ordinal).Select(Sql).ToArray();
  var sort=SortKeys(p,s,active,stable,cancellationToken);var sortNames=sort.Select(i=>columns[i]).ToArray();
  if(p.Length>1||s.Length>1) {
  var definitions=columns.Select(n=>(spec.Definition??[]).FirstOrDefault(c=>string.Equals(c.Name,n,StringComparison.OrdinalIgnoreCase))).ToArray();
@@ -322,15 +338,15 @@ public static class Engine {
  Add(pg.Operation=="変更なし"?sql.Key:pg.Key,pg,sql,sortNames);
  }
  }else if(businessMatching) {
- Dictionary<string,List<Change>> Group(HashSet<string> keys,Snapshot before,Snapshot after,int[] beforeMap,int[] afterMap,bool beforeAligned,bool afterAligned) {
+ Dictionary<string,List<Change>> Group(HashSet<string> keys,Func<string,Change> get) {
  var groups=new Dictionary<string,List<Change>>(StringComparer.Ordinal);
  foreach(var key in keys) {
- cancellationToken.ThrowIfCancellationRequested();var change=Get(key,before,after,beforeMap,afterMap,beforeAligned,afterAligned);
+ cancellationToken.ThrowIfCancellationRequested();var change=get(key);
  var values=change.After??change.Before!;var matchingKey=System.Text.Json.JsonSerializer.Serialize(matchIndexes.Select(i=>values[i]).ToArray());
  if(!groups.TryGetValue(matchingKey,out var list))groups.Add(matchingKey,list=[]);list.Add(change);
  }return groups;
  }
- var pgGroups=Group(candidates,pb,pa,identity,pm,true,pgAfterAligned);var sqlGroups=Group(sqlCandidates,sb,sa,bm,sm,sqlBeforeAligned,sqlAfterAligned);
+ var pgGroups=Group(candidates,Pg);var sqlGroups=Group(sqlCandidates,Sql);
  foreach(var key in pgGroups.Keys.Concat(sqlGroups.Keys).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)) {
  cancellationToken.ThrowIfCancellationRequested();var p=pgGroups.GetValueOrDefault(key)??[];var s=sqlGroups.GetValueOrDefault(key)??[];
  // 同じ業務キーで削除＋再追加が起きても両方を残す。まず同種の操作を照合し、残りは種別不一致として扱う。
@@ -339,7 +355,7 @@ public static class Engine {
  }
  }else foreach(var key in candidates.Order(StringComparer.Ordinal)) {
  cancellationToken.ThrowIfCancellationRequested();
- var p=Get(key,pb,pa,identity,pm,true,pgAfterAligned);var s=Get(key,sb,sa,bm,sm,sqlBeforeAligned,sqlAfterAligned);
+ var p=Pg(key);var s=Sql(key);
  if(p.Operation=="変更なし"&&s.Operation=="変更なし")continue;
  // 変更検出とDB間の判定は独立。更新前や更新列が異なっても、操作後の取得値が同じなら一致。
  // 片側だけの操作は比較する変更行がないため、全対象列を不一致にする。

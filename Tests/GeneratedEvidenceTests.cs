@@ -117,6 +117,61 @@ public sealed class GeneratedEvidenceTests
     }
 
     [TestMethod]
+    public void MultiRowUpdatesKeepBothBlocksAndJudgeRawValuesAcrossAllRows()
+    {
+        // 同じ表示になる異なる値。各位置に1件だけ差を置き、末尾以外の差も判定に残す。
+        (string? Raw,string Display)[] pairs=[(null,"〈NULL〉"),("","〈空文字〉"),("\n",@"\n"),("\t",@"\t")];
+        foreach(var auto in new[]{false,true})
+        for(var pg=0;pg<=4;pg++)
+        for(var sql=0;sql<=4;sql++)
+        for(var mismatch=-1;mismatch<Math.Min(pg,sql);mismatch++) {
+            var context=$"auto={auto}, pg={pg}, sql={sql}, mismatch={mismatch}";
+            var spec=new TableSpec("public","updates",["id"],["stamp"],AutoMatch:auto);
+            Snapshot State(int count,bool after,bool isSql) {
+                var rows=new Dictionary<string,string?[]>();
+                foreach(var i in Enumerable.Range(0,count).Reverse()) {
+                    var id=i.ToString(CultureInfo.InvariantCulture);
+                    var value=isSql&&i==mismatch?pairs[i].Display:pairs[i].Raw;
+                    rows.Add(id,[id,"L"+id,after?value:"old",isSql?"S":"P"]);
+                }
+                return new(["id","line","value","stamp"],rows,DateTimeOffset.UnixEpoch);
+            }
+            using var book=new EvidenceWorkbook();
+            book.Add(State(pg,false,false),State(pg,true,false),State(sql,false,true),State(sql,true,true),spec);
+            var (xml,results,preview)=book.Finish();
+            var n=Math.Max(pg,sql);
+            Assert.AreEqual(n,results.Length,context);
+            for(var i=0;i<n;i++)
+                Assert.AreEqual(pg!=sql||i==mismatch?"不一致":"一致",results[i].判定,context);
+
+            var labels=auto&&n>1?3:2;
+            var data=n==0?0:Math.Max(1,pg)+Math.Max(1,sql);
+            foreach(var rows in new[]{preview.Rows,Engine.ReadPreview(xml).Rows}) {
+                Assert.AreEqual(labels+6+2*data,rows.Length,context);
+                Assert.AreEqual(0,rows[labels+2+data].Length,context);
+                foreach(var after in new[]{false,true}) {
+                    var start=labels+(after?data+3:0);
+                    Assert.AreEqual(after?"操作後":"操作前",rows[start].Single().Value,context);
+                    var index=start+2;
+                    foreach(var (db,count) in new[]{("PostgreSQL",pg),("SQL Server",sql)}) {
+                        if(n>0&&count==0)
+                            CollectionAssert.AreEqual(new[]{db,"変更なし","","","",""},rows[index++].Select(c=>c.Value).ToArray(),context);
+                        for(var i=0;i<count;i++) {
+                            var row=rows[index++];
+                            Assert.AreEqual(db,row[0].Value,context);
+                            Assert.AreEqual("更新",row[1].Value,context);
+                            Assert.AreEqual("L"+i,row[3].Value,context);
+                            Assert.AreEqual(new PreviewCell(after?pairs[i].Display:"old","#fff2cc"),row[4],context);
+                        }
+                    }
+                }
+                var marks=pg!=sql?new[]{"×","×","×","×"}:new[]{"◯","◯",mismatch<0?"◯":"×","除外"};
+                CollectionAssert.AreEqual(marks,rows[^1].Skip(2).Select(c=>c.Value).ToArray(),context);
+            }
+        }
+    }
+
+    [TestMethod]
     public void AutomaticOrderUsesNumericValuesAndJudgesExcludedSortCandidates()
     {
         string[] columns=["id","line","stamp","value"];

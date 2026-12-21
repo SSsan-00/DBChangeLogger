@@ -49,6 +49,23 @@ public sealed class LargeTableTests
             var spec=new TableSpec("public",name,["id"],[]);
             // 比較結果のシリアライズ時間も双方に含む。DB取得・COUNT・Excel貼付は計測対象外。
             Measure(name+"-compare",()=>JsonSerializer.Serialize(Engine.Compare(before,afterSnapshot,before,afterSnapshot,spec)));
+            if(name=="sparse"&&Environment.GetEnvironmentVariable("EVIDENCE_TUNING_SPARSE_ONLY")=="1") {
+                // 返却順は保証されない。同じ更新を逆順でも測り、同件数の削除＋追加も区別する。
+                next=next.ToDictionary(pair=>new string(pair.Key.AsSpan()),pair=>pair.Value,StringComparer.Ordinal);
+                afterSnapshot=before with{Rows=next};
+                var automatic=spec with{AutoMatch=true};
+                string Compare(Snapshot after)=>JsonSerializer.Serialize(Engine.Compare(before,after,before,after,automatic));
+                Measure("auto",()=>Compare(afterSnapshot));
+                var reversed=before with{Rows=next.Reverse().ToDictionary(StringComparer.Ordinal)};
+                Measure("auto-reversed",()=>Compare(reversed));
+                Assert.AreEqual(signatures["auto"],signatures["auto-reversed"]);
+                var replaced=new Dictionary<string,string?[]>(next,StringComparer.Ordinal);
+                replaced.Remove("[\"1\"]");
+                var row=rows["[\"1\"]"].ToArray();row[0]="X";replaced.Add("[\"X\"]",row);
+                var mixed=before with{Rows=replaced};
+                Measure("auto-replaced",()=>Compare(mixed));
+                break;
+            }
             if(name=="wide") {
                 var changes=Engine.Compare(before,afterSnapshot,before,afterSnapshot,spec);
                 Measure("wide-export",()=>Engine.Render(columns,changes,spec,before,afterSnapshot,before,afterSnapshot,true).SpreadsheetXml);
@@ -102,6 +119,23 @@ public sealed class LargeTableTests
         JsonSerializer.Serialize(stream,preview);
         stream.FlushFinalBlock();
         return Convert.ToHexString(hash.Hash!);
+    }
+
+    [TestMethod]
+    public void EqualRowCountsDoNotRuleOutInsertions()
+    {
+        var spec=new TableSpec("public","keys",["id"],[]);
+        Snapshot State(StringComparer comparer,params string[] keys)=>new(["id"],
+            keys.ToDictionary(k=>k,k=>new string?[]{k},comparer),DateTimeOffset.UnixEpoch);
+        var before=State(StringComparer.Ordinal,"a","A");
+        foreach(var comparer in new[]{StringComparer.Ordinal,StringComparer.OrdinalIgnoreCase}) {
+            // OrdinalIgnoreCaseでは前の2キーが後の同じ1キーにヒットする。
+            var after=State(comparer,"a","z");
+            var changes=Engine.Compare(before,after,before,after,spec);
+            CollectionAssert.AreEqual(new[]{"A","z"},changes.Select(e=>e.Key).ToArray());
+            Assert.AreEqual(comparer==StringComparer.Ordinal?"削除":"更新",changes[0].Pg.Operation);
+            Assert.AreEqual("追加",changes[1].Pg.Operation);
+        }
     }
 
     [TestMethod]
