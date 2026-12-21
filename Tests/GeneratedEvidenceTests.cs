@@ -227,6 +227,29 @@ public sealed class GeneratedEvidenceTests
     }
 
     [TestMethod]
+    public void SavedPreviewKeepsRowBoundariesAndStyleAtEachCell()
+    {
+        const string ns="urn:schemas-microsoft-com:office:spreadsheet";
+        foreach(var prefix in new[]{"","s:"})
+        foreach(var width in new[]{1,5,300}) {
+            string Style(string color)=>$"<Style s:ID='a'><Interior s:Color='{color}'/></Style>";
+            var cell=$"<{prefix}Cell s:StyleID='a'><{prefix}Data xml:space='preserve'>  🍎e\u0301&amp;\r\n\t</{prefix}Data></{prefix}Cell>";
+            var xml=$"<Workbook xmlns='{ns}' xmlns:s='{ns}' xmlns:f='urn:other'>"+
+                Style("#112233")+"<Worksheet><Table><Row>"+string.Concat(Enumerable.Repeat(cell,width))+"</Row>"+
+                "<Row/><Row></Row></Table></Worksheet>"+Style("#abcdef")+
+                "<Worksheet><Table><f:Row/><Row><Cell s:StyleID='a'/><f:Cell/>"+
+                "<Cell f:StyleID='a'><Data xml:space='preserve'> \t </Data></Cell>"+
+                "<Cell s:StyleID='unknown'><Data/></Cell></Row></Table></Worksheet></Workbook>";
+            var p=Engine.ReadPreview(xml);
+            var context=$"prefix={prefix}, width={width}";
+            Assert.AreEqual(Math.Max(width,3),p.ColumnCount,context);
+            CollectionAssert.AreEqual(new[]{width,0,0,3},p.Rows.Select(r=>r.Length).ToArray(),context);
+            foreach(var c in p.Rows[0])Assert.AreEqual(new PreviewCell("  🍎e\u0301&\n\t","#112233"),c,context);
+            CollectionAssert.AreEqual(new PreviewCell[]{new("","#abcdef"),new(" \t ","#ffffff"),new("","#ffffff")},p.Rows[3],context);
+        }
+    }
+
+    [TestMethod]
     public void PreviewSignatureDetectsInteriorEditsOrderAndEmptyRows()
     {
         var d=DemoEvidence.Create();
