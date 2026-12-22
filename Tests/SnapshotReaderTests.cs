@@ -10,10 +10,10 @@ public class SnapshotReaderTests
 {
     static readonly TableSpec spec=new("public","generated",["ID"],[],AutoMatch:true);
     static async Task<Snapshot> Read(DataTable table,Snapshot? previous=null,TableSpec? settings=null,
-        CancellationToken token=default,IProgress<int>? progress=null)
+        CancellationToken token=default,IProgress<int>? progress=null,long expectedRows=1)
     {
         using var reader=table.CreateDataReader();
-        var (columns,rows)=await Engine.ReadRows(reader,true,settings??spec,previous,token,progress,1);
+        var (columns,rows)=await Engine.ReadRows(reader,true,settings??spec,previous,token,progress,expectedRows);
         return new(columns,rows,DateTimeOffset.UtcNow,(settings??spec).Keys.Length==0);
     }
 
@@ -48,6 +48,28 @@ public class SnapshotReaderTests
         }
         Assert.AreEqual("a",before.Rows["[\"3\"]"][4]);
         Assert.AreEqual(6,Engine.Compare(before,after,before,after,spec).Count);
+    }
+
+    [TestMethod]
+    public async Task CountHintsAndRepeatedStringsPreserveExactValues()
+    {
+        var table=new DataTable();
+        table.Columns.Add("id",typeof(int));table.Columns.Add("label");
+        string?[] labels=["日本語😀",null,new string("日本語😀".AsSpan()),"","0","00","a","A","é","e\u0301","a\0b"];
+        int[] ids=[0,1,255,256,-1,int.MinValue,int.MaxValue,42,43,44,45];
+        for(var i=0;i<ids.Length;i++)table.Rows.Add(ids[i],labels[i]);
+        var before=await Read(table,expectedRows:3_000_000);
+        Assert.AreEqual(ids.Length,before.Rows.Count);
+        Assert.AreSame(before.Rows["[\"0\"]"][1],before.Rows["[\"255\"]"][1]);
+        table.Rows[7][1]="a";
+        var after=await Read(table,before,expectedRows:long.MaxValue);
+        Assert.AreEqual(ids.Length,after.Rows.Count);
+        for(var i=0;i<ids.Length;i++) {
+            var key=JsonSerializer.Serialize(new[]{Engine.Normalize(ids[i])});
+            Assert.AreEqual(labels[i],before.Rows[key][1]);
+            Assert.AreEqual(i==7?"a":labels[i],after.Rows[key][1]);
+        }
+        Assert.AreEqual("[\"42\"]",Engine.Compare(before,after,before,after,spec).Single().Key);
     }
 
     [TestMethod]

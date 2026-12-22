@@ -57,8 +57,8 @@ public class CapturePerformanceTests
             File.WriteAllText(report+".progress",stage+": "+watch.Elapsed.TotalSeconds.ToString("F3")+"s");return result;
         }
         try {
-            await Execute(true,$"CREATE TABLE public.{name}(id int PRIMARY KEY, code varchar(20), amount decimal(12,2), stamp timestamp, flag boolean, note varchar(40), category int, revision bigint); INSERT INTO public.{name} SELECT i, lpad(i::text,10,'0'), i/100.0, timestamp '2026-10-08 01:02:03.123456', i%2=0, CASE WHEN i%3=0 THEN NULL ELSE 'test' END,i%10,i::bigint FROM generate_series(1,{count}) i;");
-            await Execute(false,$"CREATE TABLE dbo.{name}(id int PRIMARY KEY, code varchar(20), amount decimal(12,2), stamp datetime2(6), flag bit, note varchar(40), category int, revision bigint); WITH d(n) AS (SELECT n FROM (VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) v(n)), numbers AS (SELECT TOP ({count}) ROW_NUMBER() OVER(ORDER BY (SELECT NULL)) i FROM d a CROSS JOIN d b CROSS JOIN d c CROSS JOIN d e CROSS JOIN d f CROSS JOIN d g CROSS JOIN d h) INSERT INTO dbo.{name} SELECT i,RIGHT('0000000000'+CAST(i AS varchar(10)),10),i/100.0,CAST('2026-10-08T01:02:03.123456' AS datetime2(6)),CASE WHEN i%2=0 THEN 1 ELSE 0 END,CASE WHEN i%3=0 THEN NULL ELSE 'test' END,i%10,i FROM numbers;");
+            await Execute(true,SeedTable(true,name,count));
+            await Execute(false,SeedTable(false,name,count));
             var p=new TableSpec("public",name,["id"],[]);var s=p with{Schema="dbo"};
             // 接続・JITの初回コストを小さな取得で済ませる。シード作成時間は含めない。
             await Engine.Capture(true,pg,p with{Filter=new("id","<=","100","整数")});
@@ -114,6 +114,9 @@ public class CapturePerformanceTests
             Directory.Delete(folder,true);
         }
     }
+    internal static string SeedTable(bool pg,string name,int count)=>pg
+        ?$"CREATE TABLE public.{name}(id int PRIMARY KEY, code varchar(20), amount decimal(12,2), stamp timestamp, flag boolean, note varchar(40), category int, revision bigint); INSERT INTO public.{name} SELECT i, lpad(i::text,10,'0'), i/100.0, timestamp '2026-10-08 01:02:03.123456', i%2=0, CASE WHEN i%3=0 THEN NULL ELSE 'test' END,i%10,i::bigint FROM generate_series(1,{count}) i;"
+        :$"CREATE TABLE dbo.{name}(id int PRIMARY KEY, code varchar(20), amount decimal(12,2), stamp datetime2(6), flag bit, note varchar(40), category int, revision bigint); WITH d(n) AS (SELECT n FROM (VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) v(n)), numbers AS (SELECT TOP ({count}) ROW_NUMBER() OVER(ORDER BY (SELECT NULL)) i FROM d a CROSS JOIN d b CROSS JOIN d c CROSS JOIN d e CROSS JOIN d f CROSS JOIN d g CROSS JOIN d h) INSERT INTO dbo.{name} SELECT i,RIGHT('0000000000'+CAST(i AS varchar(10)),10),i/100.0,CAST('2026-10-08T01:02:03.123456' AS datetime2(6)),CASE WHEN i%2=0 THEN 1 ELSE 0 END,CASE WHEN i%3=0 THEN NULL ELSE 'test' END,i%10,i FROM numbers;";
     sealed class CancelProgress(CancellationTokenSource source):IProgress<(bool Pg,int Count)> {
         public bool Received;
         public void Report((bool Pg,int Count) value){if(value.Count>=10000){Received=true;source.Cancel();}}

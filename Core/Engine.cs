@@ -57,6 +57,11 @@ public static class Engine {
  var cursor=reuse?previous!.Rows.GetEnumerator():default;
  string?[]? scratch=null;
  while(await reader.ReadAsync(cancellationToken)) {
+ // 実際に100万件を超えてから、通常の倍増を繰り返さずに予約する。過小・過大なCOUNTでも最後まで読む。
+ if(rows.Count==1_000_000&&expectedRows is >1_000_000 and <=3_000_000) {
+ rows.EnsureCapacity((int)expectedRows);
+ matchingRows?.EnsureCapacity((int)expectedRows);
+ }
  // 同じ位置の行は書式変換時の候補にすぎない。行の対応は必ず主キーで確認する。
  var candidate=reuse&&cursor.MoveNext()?cursor.Current:default;
  var row=scratch??new string?[columns.Length];scratch=null;
@@ -209,7 +214,7 @@ public static class Engine {
  TypeCode.Decimal=>static(r,i,p)=>FormatValue(r.GetDecimal(i),p,"G29"),
  TypeCode.DateTime=>DateReader(),
  TypeCode.Boolean=>static(r,i,p)=>r.GetBoolean(i).ToString(),
- TypeCode.String=>static(r,i,p)=>r.GetString(i),
+ TypeCode.String=>StringReader(),
  _=>static(r,i,p)=>Normalize(r.GetValue(i))
  };
  // 同じ値を文字列に作り直さず、正規化した文字列を完全一致で比較する。
@@ -220,6 +225,15 @@ public static class Engine {
  return buffer[..length].SequenceEqual(previous)?previous:new string(buffer[..length]);
  }
  return value.ToString(format,CultureInfo.InvariantCulture);
+ }
+ // 列ごとに直近の非NULL値だけを保持する。操作前の同じキーとの照合はReadRowsで行う。
+ static ReadValue StringReader() {
+ string? last=null;
+ return (reader,index,_)=>{
+ var value=reader.GetString(index);
+ if(value!=last)last=value;
+ return last;
+ };
  }
  static ReadValue DateReader() {
  DateTime last=default;string? text=null;

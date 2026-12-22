@@ -145,6 +145,92 @@ MSTestの通常・Excelファイル検査17件が成功。旧比較とのラン�
 - Windows x64自己完結ビルド成功。2テーブルの検証画面で更新の黄色、一致の緑、片側更新の空欄行と不一致の赤、縦スクロールを確認。
 - Excelの新規検証ブックは作成できたが、画面取得が `window capture timed out: timed out waiting on channel` で2回失敗したため、実貼り付けは未確認。今回はクリップボードXMLとプレビューの一致をMSTestで確認した。
 
+## 各DB 300万件の再検証（.NET 9 x64、Release）
+
+主キー付き8列の表を使い、操作前後とも各DB 3,000,000件を全件保持します。金額の更新（id=2）、大文字小文字だけが異なる更新（4、PG は `Test`、SQL は `TEST`）、削除（3,000,000）、追加（3,000,001）を行います。全キー・全列を期待値と照合し、変更4件、不一致1件、Excel 用 XML の文字列型、先頭ゼロ、色、プレビュー再読込を検査します。Excel 本体への貼り付けは含みません。メモリは列幅・値の種類・対象表数・変更件数に依存します。Excel の上限は従来どおりです。
+
+### 逐次生成するリーダーでの検査
+
+DB 接続は不要です。操作前の辞書や行配列を渡さずに4回読み取ります。通常のテストでは同じ検査を各1,000件で行います。
+
+```powershell
+$env:EVIDENCE_RUN_THREE_MILLION = '1'
+try {
+    dotnet test Tests/Tests.csproj -c Release --filter FullyQualifiedName~ThreeMillionTests.FourIndependentSnapshots --logger "console;verbosity=detailed"
+} finally {
+    Remove-Item Env:EVIDENCE_RUN_THREE_MILLION
+}
+```
+
+Windows x64、SDK 9.0.313 での観測値です。最初の取得の割り当ては `4152519` の 1,157.2 MiB から 1,052.0 MiB、4回の取得から比較・XML 検査までのテストプロセスのピーク常駐メモリは 4,445.2 MiB から 4,074.6 MiB でした。XML の型と金額の検査を追加して再実行したところ、変更版はそれぞれ 1,053.0 MiB、4,130.3 MiB でした。全行の期待値照合はこの計測の後に実施しました。DB 通信やセッションの保存・復元は含みません。
+
+初期予約の COUNT ヒントは従来どおり最大100万件です。実際に100万件を超えた場合に限り、100万超～300万件のヒントで行辞書と対応列の重複検査用集合を拡張します。件数がずれても読み取りを打ち切りません。文字列は列ごとに直近の非 NULL 値と完全一致するときだけ共有します。操作前の再利用は従来どおり主キーと値を照合します。
+
+### 隔離 PostgreSQL と SQL Server LocalDB での検査
+
+当初のサンドボックスでは新規 LocalDB インスタンスの作成時にレジストリへのアクセスが拒否されました。後続の隔離実機試験で両実DBの通し検証に成功しました（追試を参照）。既存インスタンスは使用していません。別途、一時ハーネスで PostgreSQL 16.15 の新規クラスタと SQL 側の生成リーダーを組み合わせ、各300万件の操作前取得・DPAPI 保存・復元・操作後取得・全行照合・比較・XML 検査に成功しました。PG 取得は操作前31.59秒、操作後43.56秒、両側の保存23.86秒、復元72.14秒、比較と XML 検査2.07秒、テストプロセスのピーク常駐メモリは4,211.7 MiB でした。この部分計測は各側を順に取得した1回の実測です。
+
+Windows の同じユーザーで、新規の一時クラスタと新規の名前付き LocalDB インスタンスだけを使用します。既存インスタンス・業務 DB・アプリの保存先は使用しません。テストは専用 DB 内に一意の表を作り、`TableCatalog`、`AutomaticSpecs`、両側の `CountRows` と `CapturePair`、v5 の `SessionStore.Save/Load`（DPAPI）、変更後の再取得、`EvidenceWorkbook.Add/Finish`、`Engine.ReadPreview` を通します。保存前と復元後にも全行を確認します。
+
+以下は PowerShell 7.4 以降の新しいセッションでの実行例です。PostgreSQL の bin、SqlLocalDB、sqlcmd が使用可能な専用環境で、空いているループバックポートを選びます。初期化や起動に失敗した場合はテストを中止してください。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$env:EVIDENCE_3M_ID = [guid]::NewGuid().ToString('N')
+$env:EVIDENCE_3M_PORT = '58439'
+$env:EVIDENCE_3M_PASSWORD = [guid]::NewGuid().ToString('N')
+$db = "dbcl3m_$env:EVIDENCE_3M_ID"
+$root = (New-Item -ItemType Directory -Path "artifacts/$db").FullName
+$cluster = Join-Path $root 'pg'
+$created = $false
+$started = $false
+try {
+    Set-Content -LiteralPath "$root/pw" -Value $env:EVIDENCE_3M_PASSWORD -Encoding ascii
+    initdb -D $cluster -U $db -A scram-sha-256 --no-locale -E UTF8 --pwfile="$root/pw"
+    Remove-Item -LiteralPath "$root/pw"
+    pg_ctl -D $cluster -l "$root/pg.log" -o "-h 127.0.0.1 -p $env:EVIDENCE_3M_PORT" -w start
+    $started = $true
+    $env:PGPASSWORD = $env:EVIDENCE_3M_PASSWORD
+    createdb -w -h 127.0.0.1 -p $env:EVIDENCE_3M_PORT -U $db $db
+    SqlLocalDB create $db
+    $created = $true
+    SqlLocalDB start $db
+    $dir = $root.Replace("'", "''")
+    sqlcmd -S "(localdb)\$db" -E -C -b -Q "CREATE DATABASE [$db] ON (NAME=dbcl, FILENAME=N'$dir\test.mdf') LOG ON (NAME=dbcl_log, FILENAME=N'$dir\test.ldf')"
+    dotnet test Tests/Tests.csproj -c Release --filter FullyQualifiedName~ThreeMillionTests.IsolatedDatabaseRoundTrip --logger "console;verbosity=detailed"
+} finally {
+    Remove-Item Env:PGPASSWORD,Env:EVIDENCE_3M_ID,Env:EVIDENCE_3M_PORT,Env:EVIDENCE_3M_PASSWORD -ErrorAction SilentlyContinue
+    try {
+        if ($created) {
+            SqlLocalDB stop $db
+            SqlLocalDB delete $db
+        }
+    } finally {
+        if ($started) { pg_ctl -D $cluster -m fast -w stop }
+    }
+}
+```
+
+停止を確認してから、今回作成した `$root` のみを削除してください。両実DBの通し検証にはこのテストの成功が必要です。
+
+### 両実DBでの通し検証（2026-12-22 追試）
+
+Windows 11 x64、SDK 9.0.313、RAM 16 GB、PostgreSQL 16.15、SQL Server LocalDB 17.0.4025.3。新規の隔離DBだけを使用し、業務DBには接続していません。各DB 3,000,000件×8列を操作前・操作後に取得しました。候補版の `ThreeMillionTests.IsolatedDatabaseRoundTrip` は成功（3分19秒）。TableCatalog、全行全列の期待値照合、v5 DPAPI保存・復元、変更4件（更新2、削除1、追加1、うち不一致1）、XMLの文字列型・先頭ゼロ・色・プレビュー再読込を確認しました。
+
+| 段階 | 現行main 4152519 | 候補版 |
+|---|---:|---:|
+| 操作前取得累積割当量 | 2489.3 MiB | 2277.1 MiB |
+| 操作前取得 | 48.46秒 | 38.17秒 |
+| 暗号化保存 | 21.72秒 | 17.95秒 |
+| 復元 | 62.24秒 | 38.34秒 |
+| 操作後取得 | 110.69秒 | 22.79秒 |
+| 比較とXML | 1.59秒 | 1.02秒 |
+| テストプロセスのピーク常駐メモリ | 2340.8 MiB | 2349.0 MiB |
+
+両方とも1回ずつの実測。基準版は直前の100万件検証用ハーネスを300万件に設定し変更1件・全行指紋照合、候補版は変更4件・期待値照合とCountRowsを取得段階に含めています。基準版は他のテストも並行実行されていたため、時間・ピークメモリの差を製品の高速化率とは解釈しません。初回取得の累積割当量は約8.5%少なく、全件保持および比較・暗号化形式は維持されています。実Excelへの貼り付け、列数や長大値が異なる全テーブル、数百万件の変更すべてを1シートに出力することは検証範囲外です。
+
+
 ## 2026-12-22: 各DB 100万件の取得から保存・復元・比較まで（ローカル実DB）
 
 Windows 11 x64 / .NET SDK 9.0.313 / runtime 9.0.15 / RAM 16 GB / PostgreSQL 16.15 / SQL Server LocalDB 17.0.4025.3。ベースラインは main `582fd0e`。業務DBや利用者の保存データは使用していない。
