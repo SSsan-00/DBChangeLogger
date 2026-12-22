@@ -15,7 +15,7 @@ public sealed class EvidenceWorkbook : IDisposable
     static readonly XNamespace ss=Namespace;
     static readonly Dictionary<string,string> Styles=new[]{White,Header,Pass,Deleted,Fail,Updated,Added}
         .ToDictionary(color=>color,color=>"C"+color[1..]);
-    // WriteRawには固定タグだけを渡す。スタイルIDは上記7色の定数から生成する。
+    // 直接追記するのは固定タグだけ。スタイルIDは上記7色の定数から生成する。
     static readonly Dictionary<string,string> CellStart=Styles.ToDictionary(s=>s.Key,
         s=>$"<ss:Cell ss:StyleID=\"{s.Value}\"><ss:Data ss:Type=\"String\" xml:space=\"preserve\">");
     readonly StringBuilder xml=new("<?xml version=\"1.0\" encoding=\"utf-8\"?>");
@@ -57,8 +57,9 @@ public sealed class EvidenceWorkbook : IDisposable
         WriteTable(pb.Columns,changes,spec,token);
         foreach(var e in changes) {
             token.ThrowIfCancellationRequested();
-            var changed=e.Pg.Changed.Union(e.Sql.Changed).Select(i=>pb.Columns[i]);
-            results.Add(new(e.Key,e.Pg.Operation,e.Sql.Operation,string.Join(", ",changed),e.Match?"一致":"不一致",spec.Name));
+            // Compareの変更列は重複がない。両側同じ列なら和集合の作成を省く。
+            var changed=e.Pg.Changed.AsSpan().SequenceEqual(e.Sql.Changed)?e.Pg.Changed:e.Pg.Changed.Union(e.Sql.Changed);
+            results.Add(new(e.Key,e.Pg.Operation,e.Sql.Operation,string.Join(", ",changed.Select(i=>pb.Columns[i])),e.Match?"一致":"不一致",spec.Name));
         }
     }
 
@@ -91,6 +92,8 @@ public sealed class EvidenceWorkbook : IDisposable
         token.ThrowIfCancellationRequested();
         rowCount++;
         writer.WriteStartElement("Row",Namespace);
+        // 開始タグを閉じてから、固定タグとXmlWriterの出力を同じ順序で連結する。
+        if(!cells.IsEmpty){writer.WriteString("");writer.Flush();}
         html?.Append("<tr>");
         var line=preview==null?null:new PreviewCell[cells.Length];
         for(var i=0;i<cells.Length;i++) {
@@ -104,11 +107,12 @@ public sealed class EvidenceWorkbook : IDisposable
                 text!.Append(value);
             }
             // 文字列書式とString型の両方を維持。XMLのエスケープ・不正文字の検査はXmlWriterに任せる。
-            writer.WriteRaw(CellStart[color]);
+            xml.Append(CellStart[color]);
             writer.WriteString(value);
-            writer.WriteRaw("</ss:Data></ss:Cell>");
+            writer.Flush();
+            xml.Append("</ss:Data></ss:Cell>");
             // 列名や条件の改行はXMLを読み戻したときと同じLFにする。行値はVisibleで変換済み。
-            if(line!=null)line[i]=new(value.Replace("\r\n","\n").Replace('\r','\n'),color);
+            if(line!=null)line[i]=PreviewCell.Create(value.Replace("\r\n","\n").Replace('\r','\n'),color,i==0?null:line[i-1]);
         }
         writer.WriteEndElement();
         html?.Append("</tr>");
@@ -124,8 +128,11 @@ public sealed class EvidenceWorkbook : IDisposable
 
     void WriteTable(string[] columns,List<Evidence> evidence,TableSpec spec,CancellationToken token)
     {
-        var pgCount=evidence.Count(e=>e.Pg.Operation!="変更なし");
-        var sqlCount=evidence.Count(e=>e.Sql.Operation!="変更なし");
+        int pgCount=0,sqlCount=0;
+        foreach(var e in evidence) {
+            if(e.Pg.Operation!="変更なし")pgCount++;
+            if(e.Sql.Operation!="変更なし")sqlCount++;
+        }
         var sort=spec.AutoMatch&&spec.MatchKeys==null?evidence.FirstOrDefault()?.SortColumns:null;
         var filters=spec.Conditions;
         var condition=filters.Length==0?"":" / 条件: "+string.Concat(filters.Select((f,i)=>
@@ -177,12 +184,12 @@ public sealed class EvidenceWorkbook : IDisposable
                 }
             }
         }
-        var different=evidence.SelectMany(e=>e.Different).ToHashSet();
+        var different=pgCount==sqlCount?evidence.SelectMany(e=>e.Different).ToHashSet():null;
         var excluded=spec.Ignored.Concat(spec.ComparisonIgnored??[]).ToHashSet(StringComparer.OrdinalIgnoreCase);
         cells[0]=("判定",Header);
         cells[1]=("",White);
         for(var i=0;i<columns.Length;i++)
-            cells[i+2]=pgCount!=sqlCount?("×",Fail):excluded.Contains(columns[i])?("除外",White):different.Contains(i)?("×",Fail):("◯",Pass);
+            cells[i+2]=different==null?("×",Fail):excluded.Contains(columns[i])?("除外",White):different.Contains(i)?("×",Fail):("◯",Pass);
         Row(cells,token);
     }
 }

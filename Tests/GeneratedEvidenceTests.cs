@@ -413,6 +413,36 @@ public sealed class GeneratedEvidenceTests
     }
 
     [TestMethod]
+    public void ExcelLimitsApplyToVisibleTextAndIncludeBothMetadataColumns()
+    {
+        var spec=new TableSpec("public","edge",["id"],[]);
+        var empty=new Snapshot(["id","value"],new(),DateTimeOffset.UnixEpoch);
+        foreach(var (raw,visible) in new[]{("\t",@"\t"),("\r\n",@"\r\n"),("😀","😀"),("<&","<&")})
+        foreach(var length in new[]{32767,32768}) {
+            var prefix=new string('9',length-visible.Length);
+            var row=empty with{Rows=new(){["1"]=["1",prefix+raw]}};
+            foreach(var (before,after) in new[]{(row,empty),(empty,row)}) {
+                using var book=new EvidenceWorkbook();
+                void Add()=>book.Add(before,after,before,after,spec);
+                if(length>32767) {
+                    Assert.AreEqual(Engine.ExcelLimitError,Assert.ThrowsExactly<InvalidOperationException>(Add).Message);
+                    continue;
+                }
+                Add();
+                var (xml,_,preview)=book.Finish();
+                foreach(var result in new[]{preview,Engine.ReadPreview(xml)})
+                    Assert.AreEqual(2,result.Rows.Count(r=>r.Length==4&&r[3].Value==prefix+visible));
+            }
+        }
+        foreach(var width in new[]{16382,16383}) {
+            var columns=Enumerable.Range(1,width).Select(i=>"c"+i).ToArray();
+            string Render()=>Engine.Render(columns,[],spec,empty,empty,empty,empty,true).SpreadsheetXml;
+            if(width==16382)Assert.AreEqual(16384,Engine.ReadPreview(Render()).ColumnCount);
+            else Assert.AreEqual(Engine.ExcelLimitError,Assert.ThrowsExactly<InvalidOperationException>(()=>Render()).Message);
+        }
+    }
+
+    [TestMethod]
     public void WorkbookCountsPriorRowsAndSeparatorBeforeWritingTheNextTable()
     {
         var d=DemoEvidence.CreateSingleUpdate();
