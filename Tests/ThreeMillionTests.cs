@@ -134,11 +134,12 @@ public sealed class ThreeMillionTests
             Action<string,SavedSession> save=SessionStore.Save;
             Func<string,SavedSession> load=SessionStore.Load;
             try {
-                await Measure("Save",()=>{
+                var size=await Measure("Save",()=>{
                     save(path,new(5,"test",spec.Name,"","",[],null,null,null,null,null,[],"","",
                         Targets:[new(spec,spec,pb,sb)]));
                     return Task.FromResult(new FileInfo(path).Length);
                 });
+                TestContext.WriteLine($"Encrypted session {size} bytes");
                 pb=sb=null!;
                 GC.Collect();
                 var table=await Measure("Load",()=>Task.FromResult(load(path).Targets!.Single()));

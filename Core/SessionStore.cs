@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using System.Runtime.Versioning;
 namespace DbEvidence;
 public record SavedFilter(TableFilter Filter,string Join);
@@ -15,6 +16,16 @@ public record SavedSession(int Version,string ConnectionId,string Table,string C
 [SupportedOSPlatform("windows")]
 public static class SessionStore {
  public static string DefaultPath=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"DBChangeLogger","session.bin");
+ // 配列の各要素は標準のWriterに渡し、nullとエスケープを従来どおり出力する。
+ static readonly JsonSerializerOptions WriteOptions=new(){Converters={new StringArrayWriter()}};
+ sealed class StringArrayWriter:JsonConverter<string?[]> {
+  public override void Write(Utf8JsonWriter writer,string?[] values,JsonSerializerOptions options) {
+   writer.WriteStartArray();
+   foreach(var value in values)writer.WriteStringValue(value);
+   writer.WriteEndArray();
+  }
+  public override string?[] Read(ref Utf8JsonReader reader,Type type,JsonSerializerOptions options)=>throw new NotSupportedException();
+ }
  // 形式: magic / DPAPI鍵長 / DPAPI鍵 / IV / 暗号化したBrotli(JSON) / HMAC-SHA256。
  // 大量スナップショットを丸ごと別バッファへ複製しないよう、圧縮・暗号化をストリームで行う。
  public static void Save(string path,SavedSession session) {
@@ -27,7 +38,7 @@ public static class SessionStore {
     var protectedKey=ProtectedData.Protect(key,null,DataProtectionScope.CurrentUser);
     using(var writer=new BinaryWriter(file,System.Text.Encoding.UTF8,true)){writer.Write(0x314C4244);writer.Write(protectedKey.Length);writer.Write(protectedKey);writer.Write(aes.IV);}
     using(var crypto=new CryptoStream(file,aes.CreateEncryptor(),CryptoStreamMode.Write,true))
-     using(var compressed=new BrotliStream(crypto,CompressionLevel.Fastest,true))JsonSerializer.Serialize(compressed,session);
+     using(var compressed=new BrotliStream(crypto,CompressionLevel.Fastest,true))JsonSerializer.Serialize(compressed,session,WriteOptions);
     file.Position=0;using var mac=new HMACSHA256(key[32..]);var tag=mac.ComputeHash(file);file.Write(tag);file.Flush(true);
    }
    // 書き込み完了後に同一フォルダー内で置換し、保存失敗で前回のファイルを壊さない。
@@ -50,32 +61,48 @@ public static class SessionStore {
    var tag=reader.ReadBytes(32);if(!CryptographicOperations.FixedTimeEquals(mac.GetHashAndReset(),tag))throw new CryptographicException();
    file.Position=start;using var limited=new LimitedReadStream(file,end-start);using var aes=Aes.Create();aes.Key=key[..32];aes.IV=iv;
    using var crypto=new CryptoStream(limited,aes.CreateDecryptor(),CryptoStreamMode.Read);using var compressed=new BrotliStream(crypto,CompressionMode.Decompress);
-   var options=new JsonSerializerOptions{Converters={new StringArrayReader()}};
+   using var arrays=new StringArrayReader();
+   var resolver=new DefaultJsonTypeInfoResolver();
+   resolver.Modifiers.Add(arrays.Configure);
+   var options=new JsonSerializerOptions{TypeInfoResolver=resolver,Converters={arrays}};
    var session=JsonSerializer.Deserialize<SavedSession>(compressed,options)??throw new InvalidDataException();compressed.CopyTo(Stream.Null);
    if(session.Version is not (1 or 2 or 3 or 4 or 5))throw new InvalidDataException();return session;
   }finally{CryptographicOperations.ZeroMemory(key);}
  }
  // 読み込み1回だけで共有する。行ごとのListと拡張用配列を作らず、最後に行の配列だけを確定する。
- // 旧版の列名・設定も同じJSON文字列配列。保存側と辞書のキーは標準のまま。
- sealed class StringArrayReader:JsonConverter<string?[]> {
+ sealed class StringArrayReader:JsonConverter<string?[]>,IDisposable {
+  Dictionary<string,string?[]>? previous;
+  IEnumerator<KeyValuePair<string,string?[]>>? cursor;
+  public void Dispose(){cursor=null;previous=null;}
+  // 直前の辞書の同じ位置の行を文字列の候補にだけ使う。キーの読み込みや重複処理は標準のまま。
+  public void Configure(JsonTypeInfo info) {
+   if(info.Type!=typeof(Dictionary<string,string?[]>))return;
+   info.OnDeserializing=_=>cursor=previous?.GetEnumerator();
+   info.OnDeserialized=value=>{cursor=null;previous=(Dictionary<string,string?[]>)value;};
+  }
   readonly List<string?> row=[];
   readonly string?[] values=new string?[1024];
   public override string?[] Read(ref Utf8JsonReader reader,Type type,JsonSerializerOptions options) {
    if(reader.TokenType!=JsonTokenType.StartArray)throw new JsonException();
+   var candidate=cursor?.MoveNext()==true?cursor.Current.Value:null;
    row.Clear();
    while(reader.Read()) {
     if(reader.TokenType==JsonTokenType.EndArray)return row.ToArray();
     if(reader.TokenType==JsonTokenType.Null){row.Add(null);continue;}
     if(reader.TokenType!=JsonTokenType.String)throw new JsonException();
-    row.Add(ReadValue(ref reader));
+    row.Add(ReadValue(ref reader,candidate));
    }
    throw new JsonException();
   }
   // 短い反復値だけを固定容量で共有。衝突時もデコード後の文字列が完全に一致する場合だけ再利用する。
-  string ReadValue(ref Utf8JsonReader reader) {
+  string ReadValue(ref Utf8JsonReader reader,string?[]? old) {
    if(reader.HasValueSequence||reader.ValueSpan.Length>128)return reader.GetString()!;
    Span<char> buffer=stackalloc char[128];
-   var text=buffer[..reader.CopyString(buffer)];
+   // エスケープまたは非ASCIIが1バイトでもあれば、全体を標準の厳密なデコーダーに渡す。
+   if(reader.ValueIsEscaped||System.Text.Ascii.ToUtf16(reader.ValueSpan,buffer,out var length)!=System.Buffers.OperationStatus.Done)
+    length=reader.CopyString(buffer);
+   var text=buffer[..length];
+   if(old!=null&&row.Count<old.Length&&old[row.Count] is {} value&&text.SequenceEqual(value))return value;
    ref var slot=ref values[(uint)string.GetHashCode(text)%values.Length];
    if(slot!=null&&text.SequenceEqual(slot))return slot;
    return slot=new string(text);
