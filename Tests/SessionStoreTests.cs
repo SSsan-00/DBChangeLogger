@@ -1,10 +1,87 @@
 using DbEvidence;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Runtime.Versioning;
+using System.Text;
+using System.Text.Json;
 namespace DbEvidenceTests;
 [TestClass]
 public class SessionStoreTests {
+ [TestMethod]
+ [SupportedOSPlatform("windows")]
+ public void GeneratedRowsShareOnlyExactStringsAcrossSnapshots() {
+  if(!OperatingSystem.IsWindows()){Assert.Inconclusive("Windows DPAPIの検証です。");return;}
+  var path=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".bin");
+  // 1024枠で必ず衝突する2値を見つけ、直前の行とキャッシュの双方に異なる候補を置く。
+  var pair=Enumerable.Range(0,1025).Select(i=>"値"+i).GroupBy(s=>(uint)s.GetHashCode()%1024).First(g=>g.Count()>1).ToArray();
+  string?[] values=[null,""," ",pair[0],pair[1],"é","e\u0301","A","a","😀\0\r\n\"\\",new string('x',128),new string('x',129)];
+  var random=new Random(128);
+  var left=new Dictionary<string,string?[]> {["first"]=[pair[0],null,"",pair[1]]};
+  var right=new Dictionary<string,string?[]> {["first"]=[pair[0],"",null,pair[0]]};
+  for(var i=0;i<2000;i++) {
+   var key=JsonSerializer.Serialize(new[]{"表😀",i.ToString()});
+   var row=Enumerable.Range(0,random.Next(1,13)).Select(_=>values[random.Next(values.Length)]).ToArray();
+   left.Add(key,row);
+   if(i%7!=0)right.Add(key,i%3==0?row:row.Reverse().Skip(1).ToArray());
+  }
+  left.Add("evict",[pair[1]]);
+  var spec=new TableSpec("public","t",["id"],[]);
+  Snapshot Make(Dictionary<string,string?[]> rows)=>new(["id"],rows,DateTimeOffset.UnixEpoch);
+  var state=new SavedSession(5,"test","t","","",[],null,null,null,null,null,[],"","",
+   Targets:[new(spec,spec,Make(left),Make(right)),new(spec,spec,Make(right.Reverse().ToDictionary()),Make(left))]);
+  try {
+   SessionStore.Save(path,state);
+   var loaded=SessionStore.Load(path);
+   Assert.AreEqual(JsonSerializer.Serialize(state),JsonSerializer.Serialize(loaded));
+   var table=loaded.Targets![0];
+   var a=table.PgBefore!.Rows["first"];var b=table.SqlBefore!.Rows["first"];
+   Assert.AreNotSame(a,b);Assert.AreSame(a[0],b[0]);
+   Assert.AreNotSame(table.PgBefore.Rows["first"],loaded.Targets[1].SqlBefore!.Rows["first"]);
+  }finally{File.Delete(path);}
+ }
+
+ // Saveを通さず旧版の省略項目、重複プロパティ、不正なUTF-8を含む認証済み入力を作る。
+ [SupportedOSPlatform("windows")]
+ static void WriteFixture(string path,byte[] json) {
+  using var compressed=new MemoryStream();
+  using(var stream=new BrotliStream(compressed,CompressionLevel.Fastest,true))stream.Write(json);
+  var key=RandomNumberGenerator.GetBytes(64);
+  try {
+   var wrapped=ProtectedData.Protect(key,null,DataProtectionScope.CurrentUser);
+   using var aes=Aes.Create();aes.Key=key[..32];
+   using var file=new MemoryStream();using var writer=new BinaryWriter(file);
+   writer.Write(0x314C4244);writer.Write(wrapped.Length);writer.Write(wrapped);writer.Write(aes.IV);
+   writer.Write(aes.EncryptCbc(compressed.ToArray(),aes.IV));
+   writer.Write(HMACSHA256.HashData(key[32..],file.ToArray()));
+   File.WriteAllBytes(path,file.ToArray());
+  }finally{CryptographicOperations.ZeroMemory(key);}
+ }
+ [TestMethod]
+ [SupportedOSPlatform("windows")]
+ public void AuthenticatedLegacyJsonPreservesDuplicateSemanticsAndRejectsInvalidValues() {
+  if(!OperatingSystem.IsWindows()){Assert.Inconclusive("Windows DPAPIの検証です。");return;}
+  var path=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".bin");
+  const string json="""
+   {"Version":1,"PgBefore":{"Rows":{"x":["日本語","😀"],"y":["a"]}},
+    "SqlBefore":{"Rows":{"x":["old"],"\u0078":["\u65e5本語","😀"],"X":[],"y":[null,""]}}}
+   """;
+  try {
+   WriteFixture(path,Encoding.UTF8.GetBytes(json));
+   var actual=SessionStore.Load(path);
+   Assert.AreEqual(JsonSerializer.Serialize(JsonSerializer.Deserialize<SavedSession>(json)),JsonSerializer.Serialize(actual));
+   Assert.IsNull(actual.Targets);
+   foreach(var bad in new[]{"42","{}","[null]", "\"\\uD800\""}) {
+    WriteFixture(path,Encoding.UTF8.GetBytes(json.Replace("\"old\"",bad)));
+    Assert.ThrowsExactly<JsonException>(()=>SessionStore.Load(path));
+   }
+   var bytes=Encoding.UTF8.GetBytes(json);bytes[bytes.AsSpan().IndexOf("old"u8)]=0xff;
+   WriteFixture(path,bytes);
+   Assert.ThrowsExactly<JsonException>(()=>SessionStore.Load(path));
+   WriteFixture(path,"""{"Version":6}"""u8.ToArray());
+   Assert.ThrowsExactly<InvalidDataException>(()=>SessionStore.Load(path));
+  }finally{File.Delete(path);}
+ }
  [TestMethod]
  [SupportedOSPlatform("windows")]
  public void RestoreKeepsIndependentArraysEscapesAndExactValuesAcrossBufferBoundaries() {
@@ -22,6 +99,12 @@ public class SessionStoreTests {
    foreach(var (key,values) in rows)CollectionAssert.AreEqual(values,restored[key]);
    Assert.AreNotSame(restored["0"],restored["1"]);
    Assert.AreSame(restored["repeat"][0],restored["repeat"][1]);
+   // 書き込み完了後の置換に失敗しても一時ファイルを残さない。
+   using(File.OpenRead(path)) {
+    var error=Assert.Throws<Exception>(()=>SessionStore.Save(path,state with{Table="other"}));
+    Assert.IsTrue(error is IOException or UnauthorizedAccessException);
+   }
+   Assert.IsFalse(File.Exists(path+".tmp"));
    // 一時ファイルを作れない場合も元のセッションは読み込める。
    Directory.CreateDirectory(path+".tmp");
    Assert.ThrowsExactly<UnauthorizedAccessException>(()=>SessionStore.Save(path,state with{Table="other"}));
