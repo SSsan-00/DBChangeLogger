@@ -1,5 +1,6 @@
 using System.Data.Common;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Xml;
 using Npgsql;
@@ -19,7 +20,11 @@ public record TableFilter(string Column,string Operator,string Value,string Type
 public record Snapshot(string[] Columns, Dictionary<string,string?[]> Rows, DateTimeOffset At,bool Keyless=false);
 public record Change(string Key, string Operation, string?[]? Before, string?[]? After, int[] Changed,bool Uncertain=false);
 public record Evidence(string Key, Change Pg, Change Sql, bool Match, int[] Different,string[]? SortColumns=null);
-public record PreviewCell(string Value,string Color);
+public record PreviewCell(string Value,string Color) {
+ // 値と色が一致する隣接セルは同じ不変レコードを共有する。行配列は共有しない。
+ internal static PreviewCell Create(string value,string color,PreviewCell? previous)=>
+  previous!=null&&previous.Color==color&&previous.Value==value?previous:new(value,color);
+}
 public record EvidencePreview(PreviewCell[][] Rows,int ColumnCount);
 public static class Engine {
  public const string ExcelLimitError="Excelの上限（1セル32,767文字、1,048,576行、16,384列）を超えるため、エビデンスをコピーできません。対象を絞ってください。";
@@ -69,7 +74,7 @@ public static class Engine {
  if(matchIndexes.Length>0)ValidateMatchingRow(row,matchIndexes,matchingRows,spec,pg?"PostgreSQL":"SQL Server");
  for(var i=0;i<keys.Length;i++){keyValues[i]=row[keys[i]];if(keyValues[i]==null)throw new InvalidOperationException("主キーがNULLです。");}
  // 複合キーを区切り文字で連結すると値に区切り文字がある場合に衝突するため、JSON配列で識別する。
- var key=keys.Length==0?"row:"+rows.Count.ToString(CultureInfo.InvariantCulture):System.Text.Json.JsonSerializer.Serialize(keyValues);
+ var key=keys.Length==0?"row:"+rows.Count.ToString(CultureInfo.InvariantCulture):JsonKey(keyValues,candidate.Key);
  string?[]? old=null;
  if(candidate.Key==key){key=candidate.Key;old=candidate.Value;}
  else if(reuse)previous!.Rows.TryGetValue(key,out old);
@@ -82,6 +87,14 @@ public static class Engine {
  if(rows.Count%10000==0)progress?.Report(rows.Count);
  }
  progress?.Report(rows.Count);return(columns,rows);
+ }
+ // ASCII数字だけの単一キーはJSONでエスケープ不要。旧キーは括弧・引用符も含めて照合する。
+ static string JsonKey(string?[] values,string? previous=null) {
+ if(values is not [string id]||id.AsSpan().ContainsAnyExceptInRange('0','9'))
+ return System.Text.Json.JsonSerializer.Serialize(values);
+ if(previous!=null&&previous.StartsWith("[\"",StringComparison.Ordinal)&&previous.EndsWith("\"]",StringComparison.Ordinal)
+    &&previous.Length==id.Length+4&&previous.AsSpan(2,id.Length).SequenceEqual(id))return previous;
+ return "[\""+id+"\"]";
  }
  // 行配列をコピーせず、指定列の値だけで一意性を検証する。検証用集合は取得終了時に解放する。
  sealed class RowKeyComparer(int[] indexes):IEqualityComparer<string?[]> {
@@ -107,16 +120,23 @@ public static class Engine {
    return KeyValuePair.Create(r.Key,Align(r.Value,beforeMap));
   }).ToArray();
   var counts=new Dictionary<string?[],int>(Math.Min(before.Rows.Count,1_000_000),new RowKeyComparer(active));
-  foreach(var (_,row) in b){token.ThrowIfCancellationRequested();counts[row]=counts.GetValueOrDefault(row)+1;}
+  foreach(var (_,row) in b){token.ThrowIfCancellationRequested();CollectionsMarshal.GetValueRefOrAddDefault(counts,row,out _)++;}
   bool Take(string?[] row) {
-   if(!counts.TryGetValue(row,out var count)||count==0)return false;
-   counts[row]=count-1;
+   ref var count=ref CollectionsMarshal.GetValueRefOrNullRef(counts,row);
+   if(System.Runtime.CompilerServices.Unsafe.IsNullRef(ref count)||count==0)return false;
+   count--;
    return true;
   }
   var added=new List<(string Key,string?[] Row)>();
   foreach(var (key,row) in after.Rows){token.ThrowIfCancellationRequested();var aligned=Align(row,afterMap);if(!Take(aligned))added.Add((key,aligned));}
   var removed=new List<(string Key,string?[] Row)>();
-  foreach(var item in b){token.ThrowIfCancellationRequested();if(Take(item.Value))removed.Add((item.Key,item.Value));}
+  // 後のうち追加でない行は前をちょうど1件ずつ消費した。残数を取り切れば末尾の再走査は不要。
+  var remaining=before.Rows.Count-(after.Rows.Count-added.Count);
+  foreach(var item in b){
+   token.ThrowIfCancellationRequested();
+   if(removed.Count==remaining)break;
+   if(Take(item.Value))removed.Add((item.Key,item.Value));
+  }
   // 重複行は集合に潰さず件数差を残す。変更なしの行を除いてから識別列候補を調べる。
   Dictionary<string,(string Key,string?[] Row)>? best=null;var bestIndex=-1;
   foreach(var index in stable) {
@@ -161,7 +181,7 @@ public static class Engine {
     var hasNull=false;
     foreach(var c in changes) {
      token.ThrowIfCancellationRequested();
-     if(MatchRow(c)[index] is {} v){counts[v]=counts.GetValueOrDefault(v)+1;nonNull++;}else hasNull=true;
+     if(MatchRow(c)[index] is {} v){CollectionsMarshal.GetValueRefOrAddDefault(counts,v,out _)++;nonNull++;}else hasNull=true;
      if(c.Before!=null&&c.After!=null){known++;if(c.Before[index]==c.After[index])unchanged++;}
     }
     // NULLは順位の種類数に含めないが、単列でのグループ数にはDBごとに1つ加える。
@@ -330,12 +350,13 @@ public static class Engine {
  var beforeActive=active.Select(i=>beforeMap[i]).ToArray();var afterActive=active.Select(i=>afterMap[i]).ToArray();
  // 取得順は保証されない。同じキーが続く間だけ辞書検索を省く。
  var cursor=after.Rows.GetEnumerator();
+ var hasNext=cursor.MoveNext();
  var inStep=ReferenceEquals(after.Rows.Comparer,StringComparer.Ordinal)||ReferenceEquals(after.Rows.Comparer,EqualityComparer<string>.Default);
  var matched=0;
  foreach(var (key,row) in before.Rows) {
  cancellationToken.ThrowIfCancellationRequested();
  string?[]? next;
- if(inStep&&cursor.MoveNext()&&key==cursor.Current.Key)next=cursor.Current.Value;
+ if(inStep&&hasNext&&key==cursor.Current.Key){next=cursor.Current.Value;hasNext=cursor.MoveNext();}
  else {
   inStep=false;
   if(!after.Rows.TryGetValue(key,out next)){changedKeys.Add(key);continue;}
@@ -350,7 +371,13 @@ public static class Engine {
  // 同じ等値関係なら共通キーは重複しない。後の全キーを確認済みなら追加はない。
  cancellationToken.ThrowIfCancellationRequested();
  if(matched==after.Rows.Count&&ReferenceEquals(before.Rows.Comparer,after.Rows.Comparer))return;
- foreach(var key in after.Rows.Keys){cancellationToken.ThrowIfCancellationRequested();if(!before.Rows.ContainsKey(key))changedKeys.Add(key);}
+ // 一致した先頭部分は前に存在する。最初の不一致を含む未確認の末尾だけで追加を探す。
+ while(hasNext) {
+ cancellationToken.ThrowIfCancellationRequested();
+ var key=cursor.Current.Key;
+ if(!before.Rows.ContainsKey(key))changedKeys.Add(key);
+ hasNext=cursor.MoveNext();
+ }
  }
  var sqlCandidates=new HashSet<string>(StringComparer.Ordinal);
  if((long)pb.Rows.Count+sb.Rows.Count>=1_000_000&&Environment.ProcessorCount>1) {
@@ -366,16 +393,26 @@ public static class Engine {
  static string?[]? Row(Snapshot snapshot,string key,int[]? order)=>snapshot.Rows.TryGetValue(key,out var row)?Align(row,order):null;
  Change Pg(string key)=>Get(key,Row(pb,key,null),Row(pa,key,pgAfter));
  Change Sql(string key)=>Get(key,Row(sb,key,sqlBefore),Row(sa,key,sqlAfter));
+ // 並列の候補抽出が終わった後だけ使う。結果には該当部分のコピーを渡す。
+ var indexesBuffer=new int[active.Length];
+ int[] Differences(int[] indexes,string?[]? left,string?[]? right) {
+ var count=0;
+ foreach(var i in indexes)if(left?[i]!=right?[i])indexesBuffer[count++]=i;
+ return indexesBuffer.AsSpan(0,count).ToArray();
+ }
  Change Get(string key,string?[]? b,string?[]? a) {
- var changed=active.Where(i=>b==null||a==null||b[i]!=a[i]).ToArray();
+ var changed=b==null||a==null?active.ToArray():Differences(active,b,a);
  return new(key,b==null?(a==null?"変更なし":"追加"):a==null?"削除":changed.Length>0?"更新":"変更なし",b,a,changed);
  }
  var result=new List<Evidence>(candidates.Count);
+ var balance=0;
  var missing=new Change("","変更なし",null,null,[]);
  void Add(string key,Change p,Change s,string[]? sortColumns=null) {
  // 自動比較だけは削除前の値も判定に使う。旧方式では削除同士のAfterは両方null。
  var pg=p.After??(automatic?p.Before:null);var sql=s.After??(automatic?s.Before:null);
- var diff=p.Operation!=s.Operation?judged:judged.Where(i=>pg?[i]!=sql?[i]).ToArray();
+ if(p.Operation=="変更なし")balance--;
+ if(s.Operation=="変更なし")balance++;
+ var diff=p.Operation!=s.Operation?judged:Differences(judged,pg,sql);
  result.Add(new(key,p,s,p.Operation==s.Operation&&diff.Length==0,diff,sortColumns));
  }
  if(automatic) {
@@ -409,7 +446,7 @@ public static class Engine {
  var groups=new Dictionary<string,List<Change>>(StringComparer.Ordinal);
  foreach(var key in keys) {
  cancellationToken.ThrowIfCancellationRequested();var change=get(key);
- var values=MatchRow(change);var matchingKey=System.Text.Json.JsonSerializer.Serialize(matchIndexes.Select(i=>values[i]).ToArray());
+ var values=MatchRow(change);var matchingKey=JsonKey(matchIndexes.Select(i=>values[i]).ToArray());
  if(!groups.TryGetValue(matchingKey,out var list))groups.Add(matchingKey,list=[]);list.Add(change);
  }return groups;
  }
@@ -429,7 +466,7 @@ public static class Engine {
  Add(key,p,s);
  }
  // 件数が異なる表のサマリーと最終判定を揃える。差分行だけを走査し、全スナップショットは再走査しない。
- if(result.Count(e=>e.Pg.Operation!="変更なし")!=result.Count(e=>e.Sql.Operation!="変更なし"))
+ if(balance!=0)
  for(var i=0;i<result.Count;i++){cancellationToken.ThrowIfCancellationRequested();result[i]=result[i] with{Match=false,Different=judged};}
  return result;
  }
@@ -444,6 +481,7 @@ public static class Engine {
   const string ns=EvidenceWorkbook.Namespace;
   var cells=new List<PreviewCell>();var inRow=false;
   string? lastStyle=null;var color="#ffffff";var value="";
+  void AddCell()=>cells.Add(PreviewCell.Create(value,color,cells.Count==0?null:cells[^1]));
   // セルごとのReadSubtreeは大量の一時オブジェクトを作るため、同じReaderで終端まで走査する。
   while(!reader.EOF) {
    if(reader.NamespaceURI!=ns){reader.Read();continue;}
@@ -459,10 +497,10 @@ public static class Engine {
       var styleId=reader.GetAttribute("StyleID",ns)??"";
       if(styleId!=lastStyle){color=colors.GetValueOrDefault(styleId,"#ffffff");lastStyle=styleId;}
       value="";
-      if(reader.IsEmptyElement)cells.Add(new(value,color));
+      if(reader.IsEmptyElement)AddCell();
      }else if(type==XmlNodeType.Element&&name=="Data") {
       value=reader.ReadElementContentAsString();continue;
-     }else if(type==XmlNodeType.EndElement&&name=="Cell")cells.Add(new(value,color));
+     }else if(type==XmlNodeType.EndElement&&name=="Cell")AddCell();
      else if(type==XmlNodeType.EndElement&&name=="Row") {
       columns=Math.Max(columns,cells.Count);rows.Add(cells.ToArray());inRow=false;
      }

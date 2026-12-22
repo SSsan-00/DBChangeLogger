@@ -51,6 +51,37 @@ public class SnapshotReaderTests
     }
 
     [TestMethod]
+    public async Task GeneratedKeysMatchJsonEvenWithStaleOrReorderedBaselines()
+    {
+        string[] ids=["","0","00","01","1","10","-1","+1","１２","1\n","1\0","\\","\"","<","&","A","a","😀",
+            "a,b","b,c",new string('9',256)];
+        foreach(var keys in new string[][] {["id"],["id","part"],["part","id"]}) {
+            var settings=spec with{Keys=keys};
+            var table=new DataTable();
+            table.Columns.Add("id");table.Columns.Add("part");
+            foreach(var id in ids)
+                foreach(var part in keys.Length==1?new[]{"x"}:ids)table.Rows.Add(id,part);
+            var previous=await Read(table,settings:settings);
+            var stale=previous with{Rows=previous.Rows.ToDictionary(p=>"!"+p.Key[1..],p=>p.Value)};
+            foreach(var baseline in new[]{previous,stale}) {
+                var actual=await Read(table,baseline,settings);
+                Assert.AreEqual(table.Rows.Count,actual.Rows.Count);
+                foreach(DataRow r in table.Rows) {
+                    var key=JsonSerializer.Serialize(keys.Select(k=>(string)r[k]).ToArray());
+                    CollectionAssert.AreEqual(r.ItemArray,actual.Rows[key],key);
+                }
+                table.ImportRow(table.Rows[0]);
+                await Assert.ThrowsExactlyAsync<InvalidOperationException>(()=>Read(table,baseline,settings));
+                table.Rows.RemoveAt(table.Rows.Count-1);
+            }
+            var reverse=table.Clone();
+            foreach(var row in table.Rows.Cast<DataRow>().Reverse())reverse.ImportRow(row);
+            var reordered=await Read(reverse,previous,settings);
+            foreach(var (key,row) in previous.Rows)Assert.AreSame(row,reordered.Rows[key]);
+        }
+    }
+
+    [TestMethod]
     public async Task CountHintsAndRepeatedStringsPreserveExactValues()
     {
         var table=new DataTable();

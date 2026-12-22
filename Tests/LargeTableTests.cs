@@ -139,6 +139,30 @@ public sealed class LargeTableTests
     }
 
     [TestMethod]
+    public void EveryOrderedSubsetKeepsTheFirstUnmatchedKey()
+    {
+        string[] keys=["1","01","a","A"];
+        IEnumerable<string[]> Orders(string[] prefix) {
+            yield return prefix;
+            foreach(var next in keys.Except(prefix))
+                foreach(var order in Orders([..prefix,next]))yield return order;
+        }
+        Snapshot State(IEnumerable<string> order,StringComparer? comparer=null)=>new(["id"],
+            order.ToDictionary(k=>k,k=>new string?[]{k},comparer),DateTimeOffset.UnixEpoch);
+        var spec=new TableSpec("public","prefix",["id"],[]);
+        for(int mask=0;mask<16;mask++) {
+            var before=State(keys.Where((_,i)=>(mask&(1<<i))!=0));
+            foreach(var order in Orders([])) {
+                var after=State(order,StringComparer.Ordinal);
+                var expected=keys.Where(k=>before.Rows.ContainsKey(k)!=order.Contains(k)).Order(StringComparer.Ordinal)
+                    .Select(k=>(k,order.Contains(k)?"追加":"削除")).ToArray();
+                var changes=Engine.Compare(before,after,before,after,spec);
+                CollectionAssert.AreEqual(expected,changes.Select(e=>(e.Key,e.Pg.Operation)).ToArray());
+            }
+        }
+    }
+
+    [TestMethod]
     public void OptimizedComparisonMatchesOriginalForMixedChangesAndColumnOrders()
     {
         var random = new Random(5729);
@@ -159,6 +183,39 @@ public sealed class LargeTableTests
             var pb=Make(false);var pa=Make(run%2==0);var sb=Make(true);var sa=Make(false);
             var spec=new TableSpec("public","large",["id"],["ignored"]);
             Assert.AreEqual(JsonSerializer.Serialize(OriginalCompare(pb,pa,sb,sa,spec)),JsonSerializer.Serialize(Engine.Compare(pb,pa,sb,sa,spec)));
+        }
+    }
+
+    [TestMethod]
+    public void DenseChangesKeepColumnOrderAndIndependentDifferences()
+    {
+        var random=new Random(702);
+        foreach(var width in new[]{2,31,64,127,300}) {
+            var columns=Enumerable.Range(0,width).Select(i=>"c"+i).ToArray();
+            var spec=new TableSpec("public","dense",["c0"],columns.Where((_,i)=>i%11==7).ToArray());
+            Snapshot Make(bool reverse) {
+                var rows=new Dictionary<string,string?[]>();
+                for(int i=0;i<32;i++) {
+                    if(random.Next(8)==0)continue;
+                    var key=i.ToString(CultureInfo.InvariantCulture);
+                    string?[] values=[null,"","A","a","0","00","〈NULL〉","日本語"];
+                    var row=columns.Select(_=>values[random.Next(values.Length)]).ToArray();
+                    row[0]=key;
+                    if(reverse)Array.Reverse(row);
+                    rows.Add(key,row);
+                }
+                return new(reverse?columns.Reverse().ToArray():columns,rows,DateTimeOffset.UnixEpoch);
+            }
+            var pb=Make(false);var pa=Make(true);var sb=Make(true);var sa=Make(false);
+            foreach(var sqlAfter in new[]{sa,sb}) {
+                var expected=OriginalCompare(pb,pa,sb,sqlAfter,spec);
+                var actual=Engine.Compare(pb,pa,sb,sqlAfter,spec);
+                Assert.AreEqual(JsonSerializer.Serialize(expected),JsonSerializer.Serialize(actual));
+                using var book=new EvidenceWorkbook();
+                book.Add(pb,pa,sb,sqlAfter,spec);
+                CollectionAssert.AreEqual(expected.Select(e=>string.Join(", ",e.Pg.Changed.Concat(e.Sql.Changed)
+                    .Distinct().Select(i=>columns[i]))).ToArray(),book.Finish().Results.Select(r=>r.変更列).ToArray());
+            }
         }
     }
 

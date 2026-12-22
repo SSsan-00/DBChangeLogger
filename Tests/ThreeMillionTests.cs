@@ -29,6 +29,16 @@ public sealed class ThreeMillionTests
     [TestMethod]
     public Task CheckStreamingFixture()=>StreamSnapshots(1000);
 
+    [TestMethod,TestCategory("Performance")]
+    public async Task GeneratedSessionRoundTrip()
+    {
+        if(!OperatingSystem.IsWindows()||Environment.GetEnvironmentVariable("EVIDENCE_SESSION_ROWS")==null)
+            Assert.Inconclusive("生成した行の取得・暗号化・復元・再取得を測定します。");
+        var count=int.Parse(Environment.GetEnvironmentVariable("EVIDENCE_SESSION_ROWS")!,Invariant);
+        Assert.IsTrue(count is >=10 and <=Count);
+        await StreamSnapshots(count,true);
+    }
+
     [TestMethod,TestCategory("Integration"),TestCategory("Performance")]
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public async Task IsolatedDatabaseRoundTrip()
@@ -107,22 +117,38 @@ public sealed class ThreeMillionTests
         }
     }
 
-    async Task StreamSnapshots(int count)
+    async Task StreamSnapshots(int count,bool restore=false)
     {
         var spec=new TableSpec("public","generated",["id"],[],AutoMatch:true);
-        async Task<Snapshot> Read(bool pg,bool after)
+        async Task<Snapshot> Read(bool pg,bool after,Snapshot? previous=null)
         {
-            // 操作前の行や辞書を操作後の入力には使わない。
             using var reader=new GeneratedReader(count,pg,after);
-            var (columns,rows)=await Engine.ReadRows(reader,pg,spec,null,default,null,count);
+            var (columns,rows)=await Engine.ReadRows(reader,pg,spec,previous,default,null,count);
             return new(columns,rows,DateTimeOffset.UnixEpoch);
         }
         var pb=await Measure("PG before",()=>Read(true,false));
         var sb=await Measure("SQL before",()=>Read(false,false));
-        var pa=await Measure("PG after",()=>Read(true,true));
-        var sa=await Measure("SQL after",()=>Read(false,true));
-        Assert.AreNotSame(pb.Rows["[\"1\"]"],pa.Rows["[\"1\"]"]);
-        Assert.AreNotSame(sb.Rows["[\"1\"]"],sa.Rows["[\"1\"]"]);
+        if(restore&&OperatingSystem.IsWindows()) {
+            CheckRows(pb,sb,count,false);
+            var path=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".bin");
+            Action<string,SavedSession> save=SessionStore.Save;
+            Func<string,SavedSession> load=SessionStore.Load;
+            try {
+                await Measure("Save",()=>{
+                    save(path,new(5,"test",spec.Name,"","",[],null,null,null,null,null,[],"","",
+                        Targets:[new(spec,spec,pb,sb)]));
+                    return Task.FromResult(new FileInfo(path).Length);
+                });
+                pb=sb=null!;
+                GC.Collect();
+                var table=await Measure("Load",()=>Task.FromResult(load(path).Targets!.Single()));
+                pb=table.PgBefore!;sb=table.SqlBefore!;
+            } finally {File.Delete(path);}
+        }
+        var pa=await Measure("PG after",()=>Read(true,true,restore?pb:null));
+        var sa=await Measure("SQL after",()=>Read(false,true,restore?sb:null));
+        Assert.AreEqual(restore,ReferenceEquals(pb.Rows["[\"1\"]"],pa.Rows["[\"1\"]"]));
+        Assert.AreEqual(restore,ReferenceEquals(sb.Rows["[\"1\"]"],sa.Rows["[\"1\"]"]));
         Assert.AreNotSame(pb.Rows["[\"1\"]"],sb.Rows["[\"1\"]"]);
         await Measure("Compare and XML",()=>Task.FromResult(CheckWorkbook(pb,pa,sb,sa,spec,count)));
         CheckRows(pb,sb,count,false);
@@ -137,7 +163,7 @@ public sealed class ThreeMillionTests
         timer.Stop();
         var allocated=GC.GetTotalAllocatedBytes(true)-bytes;
         using var process=Process.GetCurrentProcess();
-        TestContext.WriteLine($"{stage} {timer.Elapsed.TotalSeconds:F2}s, allocated {allocated/1048576d:F1} MiB, peak working set {process.PeakWorkingSet64/1048576d:F1} MiB");
+        TestContext.WriteLine($"{stage} {timer.Elapsed.TotalSeconds:F4}s, allocated {allocated/1048576d:F2} MiB, peak working set {process.PeakWorkingSet64/1048576d:F1} MiB");
         return result;
     }
 
