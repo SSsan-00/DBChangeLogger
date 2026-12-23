@@ -28,10 +28,10 @@ class MainForm:Form {
  readonly Button addFilter=new(){Text="＋ 条件を追加",AutoSize=true};
  readonly Button before=new(){Text="操作前を取得",AutoSize=true},after=new(){Text="操作後を取得・比較",AutoSize=true},copy=new(){Text="エビデンスをコピー",AutoSize=true,Enabled=false};
  readonly Button cancel=new(){Text="中断",AutoSize=true,Enabled=false};
- readonly Label rowCounts=new(){Text="取得対象件数: 未確認",AutoSize=true,MaximumSize=new Size(870,0)};CancellationTokenSource? execution;object? captureStage;
+ readonly Label rowCounts=new(){Text="取得対象件数: 未確認",AutoSize=true,MaximumSize=new Size(870,0)};CancellationTokenSource? execution,saveCancellation;object? captureStage;
  readonly Label status=new(){AutoSize=true,MaximumSize=new Size(870,0)};readonly DataGridView grid=new(){Dock=DockStyle.Fill,Visible=false,ReadOnly=true,AllowUserToAddRows=false,AllowUserToDeleteRows=false,VirtualMode=true,ColumnHeadersVisible=false,RowHeadersVisible=false,BackgroundColor=SystemColors.Window,AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.None};
  EvidencePreview? preview;
- readonly bool demo;bool closingAllowed,stateBusy;string selectedTable="";ResultSummary[] results=[];
+ readonly bool demo;readonly string sessionPath;bool closingAllowed,stateBusy;string selectedTable="";ResultSummary[] results=[];
  // 各追跡対象の操作前は最初の比較基準。操作後を再取得しても置き換えない。
  readonly List<TrackedTable> targets=[];
  readonly ListBox trackedList=new(){Width=735,Height=24,HorizontalScrollbar=true,IntegralHeight=false};
@@ -39,7 +39,7 @@ class MainForm:Form {
  bool refreshingTargets;
  bool HasBaseline=>targets.Count>0&&targets.All(t=>t.PgBefore!=null&&t.SqlBefore!=null);
  string? spreadsheetXml;readonly Control[] settings;
- public MainForm(bool demo=false,bool multipleDemo=false){this.demo=demo;Text="DBChangeLogger";ClientSize=new Size(900,300);BackColor=SystemColors.Window;
+ public MainForm(bool demo=false,bool multipleDemo=false,string? sessionPath=null){this.demo=demo;this.sessionPath=sessionPath??SessionStore.DefaultPath;Text="DBChangeLogger";ClientSize=new Size(900,300);BackColor=SystemColors.Window;
  void Field(string label,Control input){var line=new FlowLayoutPanel(){Width=870,Height=30};line.Controls.Add(new Label(){Text=label,Width=100,Height=27,TextAlign=ContentAlignment.MiddleLeft});line.Controls.Add(input);panel.Controls.Add(line);}
  var tableInputs=new FlowLayoutPanel(){Width=750,Height=28};tableInputs.Controls.AddRange(new Control[]{table,reload});Field("テーブル一覧",tableInputs);
  var projectionInputs=new FlowLayoutPanel(){Width=750,Height=28};projectionInputs.Controls.AddRange(new Control[]{selectedColumns,pickColumns});Field("取得列",projectionInputs);
@@ -50,7 +50,7 @@ class MainForm:Form {
  reload.Click+=async(_,_)=>await LoadTables();
  var conditionHeader=new FlowLayoutPanel(){Width=870,Height=30};conditionHeader.Controls.AddRange(new Control[]{new Label(){Text="検索条件",Width=100,Height=27,TextAlign=ContentAlignment.MiddleLeft},addFilter});panel.Controls.Add(conditionHeader);
  panel.Controls.Add(filterRows);AddFilterRow();addFilter.Click+=(_,_)=>AddFilterRow();
- cancel.Click+=(_,_)=>{execution?.Cancel();status.Text="中断しています…";};FormClosing+=async(_,e)=>{if(closingAllowed)return;e.Cancel=true;if(stateBusy){status.Text="保存・復元が完了するまでお待ちください。";return;}if(execution!=null){execution.Cancel();status.Text="処理を中断してから、もう一度閉じてください。";return;}try{Enabled=false;await SaveSession();closingAllowed=true;Close();}catch{Enabled=true;status.Text="前回の内容を保存できませんでした。保存先の空き容量・権限を確認してください。";}};
+ cancel.Click+=(_,_)=>{(saveCancellation??execution)?.Cancel();cancel.Enabled=false;status.Text="中断しています…";};FormClosing+=async(_,e)=>{if(closingAllowed)return;e.Cancel=true;if(stateBusy)return;if(execution!=null){execution.Cancel();status.Text="処理を中断してから、もう一度閉じてください。";return;}try{if(await SaveSession()){closingAllowed=true;Close();}}catch{status.Text="前回の内容を保存できませんでした。保存先の空き容量・権限を確認してください。";}};
  var targetButtons=new FlowLayoutPanel(){Width=750,Height=30,WrapContents=false};targetButtons.Controls.AddRange(new Control[]{addTarget,removeTarget});
  var targetInputs=new FlowLayoutPanel(){Width=750,AutoSize=true,FlowDirection=FlowDirection.TopDown,WrapContents=false};targetInputs.Controls.AddRange(new Control[]{trackedList,targetButtons});
  var targetLine=new FlowLayoutPanel(){Width=870,AutoSize=true,WrapContents=false};targetLine.Controls.Add(new Label(){Text="追跡対象",Width=100,Height=27,TextAlign=ContentAlignment.MiddleLeft});targetLine.Controls.Add(targetInputs);panel.Controls.Add(targetLine);
@@ -95,20 +95,36 @@ class MainForm:Form {
  }
  protected override void WndProc(ref Message m){if((uint)m.Msg==Program.ActivateMessage){if(WindowState==FormWindowState.Minimized)WindowState=FormWindowState.Normal;Show();Activate();BringToFront();}base.WndProc(ref m);}
  string ConnectionId=>Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(pgConnection+"\0"+sqlConnection)));
- async Task SaveSession() {
- if(demo)return;
- var finalStatus=status.Text;
+ sealed class SaveProgress(Action<SessionSaveProgress> report):IProgress<SessionSaveProgress> {public void Report(SessionSaveProgress value)=>report(value);}
+ async Task<bool> SaveSession() {
+ if(demo)return true;
+ if(stateBusy)return false;
+ const string unsaved=" 保存を中断しました。今回の内容は未保存です。";
+ var finalStatus=status.Text.EndsWith(unsaved,StringComparison.Ordinal)?status.Text[..^unsaved.Length]:status.Text;
  var state=new SavedSession(5,ConnectionId,selectedTable,selectedColumns.Text,ignore.Text,filterRows.Controls.OfType<FilterRow>().Select(r=>r.Saved).ToArray(),
   null,null,null,null,spreadsheetXml,results,rowCounts.Text,finalStatus,"",targets.ToArray());
- stateBusy=true;Enabled=false;status.Text="前回の内容を暗号化して保存中…";
- try{await Task.Run(()=>SessionStore.Save(SessionStore.DefaultPath,state));status.Text=finalStatus;}
- finally{status.Text=finalStatus;stateBusy=false;Enabled=true;}
+ stateBusy=true;using var cts=new CancellationTokenSource();saveCancellation=cts;
+ // 親パネルは有効に保ち、中断以外の操作だけを一時的に無効化する。
+ var buttons=cancel.Parent!;var controls=panel.Controls.Cast<Control>().Where(c=>c!=buttons&&c!=status&&c!=rowCounts).Concat(buttons.Controls.Cast<Control>().Where(c=>c!=cancel)).Append(grid).ToArray();
+ var enabled=controls.Select(c=>c.Enabled).ToArray();foreach(var control in controls)control.Enabled=false;
+ cancel.Enabled=true;status.Text="保存準備中…（中断できます）";
+ var progress=new SaveProgress(value=>Invoke(()=>{
+  if(value.Stage=="commit"){cancel.Enabled=false;status.Text="保存を確定中…（この段階は中断できません）";}
+  else if(!cts.IsCancellationRequested)status.Text=value.Stage switch {
+   "serialize"=>$"圧縮・暗号化して保存中… 入力 {value.Processed:N0} バイト（中断できます）",
+   "flush"=>"ディスクに保存中…（中断は書き込み完了後に反映）",
+   _=>$"保存データを認証中… {value.Processed:N0} / {value.Total:N0} バイト（中断できます）"};
+ }));
+ try{await Task.Run(()=>SessionStore.Save(sessionPath,state,cts.Token,progress));status.Text=finalStatus;return true;}
+ catch(OperationCanceledException) when(cts.IsCancellationRequested){status.Text=finalStatus+unsaved;return false;}
+ catch{status.Text=finalStatus;throw;}
+ finally{saveCancellation=null;stateBusy=false;for(var i=0;i<controls.Length;i++)controls[i].Enabled=enabled[i];cancel.Enabled=false;}
  }
  async Task RestoreSession() {
- if(!File.Exists(SessionStore.DefaultPath))return;
+ if(!File.Exists(sessionPath))return;
  stateBusy=true;Enabled=false;status.Text="前回の内容を復元中…";
  try {
- var restored=await Task.Run(()=>SessionStore.Load(SessionStore.DefaultPath));selectedTable=restored.Table;selectedColumns.Text=restored.Columns;ignore.Text=restored.Ignored;
+ var restored=await Task.Run(()=>SessionStore.Load(sessionPath));selectedTable=restored.Table;selectedColumns.Text=restored.Columns;ignore.Text=restored.Ignored;
  filterRows.Controls.Clear();foreach(var filter in restored.Filters)AddFilterRow().Restore(filter);if(filterRows.Controls.Count==0)AddFilterRow();ResizeFilterRows();status.Text=restored.Status+"（前回の入力を復元）";
  // 旧単一テーブルの保存データも、追跡対象1件として引き継ぐ。
  var savedTargets=restored.Targets??(restored.PgSpec!=null&&restored.SqlSpec!=null?[new TrackedTable(restored.PgSpec,restored.SqlSpec,restored.PgBefore,restored.SqlBefore,restored.Counts)]:[]);
@@ -249,7 +265,7 @@ class MainForm:Form {
  UpdateTableSelection();
  }
  async Task LoadTables(bool preserve=false) {
- if(execution!=null||string.IsNullOrEmpty(pgConnection))return;
+ if(execution!=null||stateBusy||string.IsNullOrEmpty(pgConnection))return;
  if(!preserve)ClearCaptured();
  await Execute(async()=>{
  var previousSelection=selectedTable;table.Items.Clear();
@@ -284,7 +300,7 @@ class MainForm:Form {
  }
  // DBドライバーの例外本文には接続先等が入り得る。UIへそのまま表示せず、共有時も詳細を漏らさない。
  async Task Execute(Func<Task> action,bool capturing=false){
- if(execution!=null)return;if(capturing){spreadsheetXml=null;results=[];RefreshResults();}execution=new CancellationTokenSource();trackedList.Enabled=false;
+ if(execution!=null||stateBusy)return;if(capturing){spreadsheetXml=null;results=[];RefreshResults();}execution=new CancellationTokenSource();trackedList.Enabled=false;
  before.Enabled=after.Enabled=copy.Enabled=false;foreach(Control c in before.Parent!.Controls)c.Enabled=false;cancel.Enabled=true;foreach(var c in settings)c.Enabled=false;
  var completed=false;
  try{await action();completed=true;}

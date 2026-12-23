@@ -8,6 +8,36 @@ using System.Text.Json;
 namespace DbEvidenceTests;
 [TestClass]
 public class SessionStoreTests {
+ sealed class InlineProgress(Action<SessionSaveProgress> action):IProgress<SessionSaveProgress> {public void Report(SessionSaveProgress progress)=>action(progress);}
+ [TestMethod]
+ [SupportedOSPlatform("windows")]
+ public void CancellationDuringWritingOrAuthenticationKeepsPreviousFile() {
+  if(!OperatingSystem.IsWindows()){Assert.Inconclusive("Windows DPAPIの検証です。");return;}
+  var path=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".bin");
+  var rows=Enumerable.Range(0,12000).ToDictionary(i=>i.ToString(),i=>new string?[]{i.ToString(),new string('x',80)});
+  var state=new SavedSession(5,"test","old","","",[],null,null,new Snapshot(["id"],rows,DateTimeOffset.UnixEpoch),null,null,[],"","");
+  try {
+   SessionStore.Save(path,state);var original=File.ReadAllBytes(path);
+   foreach(var stage in new[]{"serialize","authenticate","flush"}) {
+    using var cancellation=new CancellationTokenSource();var observed=false;
+    var progress=new InlineProgress(p=>{if(p.Stage==stage&&(p.Processed>0||stage=="flush")){observed=true;if(stage=="authenticate")Assert.IsTrue(p.Total>=p.Processed);cancellation.Cancel();}});
+    Assert.Throws<OperationCanceledException>(()=>SessionStore.Save(path,state with{Table="new"},cancellation.Token,progress));
+    Assert.IsTrue(observed,stage);CollectionAssert.AreEqual(original,File.ReadAllBytes(path));Assert.IsFalse(File.Exists(path+".tmp"));Assert.AreEqual("old",SessionStore.Load(path).Table);
+   }
+   using var atCommit=new CancellationTokenSource();
+   Assert.Throws<OperationCanceledException>(()=>SessionStore.Save(path,state with{Table="new"},atCommit.Token,new InlineProgress(p=>{if(p.Stage=="commit")atCommit.Cancel();})));
+   CollectionAssert.AreEqual(original,File.ReadAllBytes(path));Assert.IsFalse(File.Exists(path+".tmp"));
+   var updates=new List<SessionSaveProgress>();
+   SessionStore.Save(path,state with{Table="new"},CancellationToken.None,new InlineProgress(updates.Add));
+   CollectionAssert.AreEqual(new[]{"serialize","authenticate","flush","commit"},updates.Select(p=>p.Stage).Distinct().ToArray());
+   foreach(var phase in updates.GroupBy(p=>p.Stage)) {
+    var counts=phase.Select(p=>p.Processed).ToArray();
+    CollectionAssert.AreEqual(counts.Order().ToArray(),counts);
+   }
+   var verified=updates.Last(p=>p.Stage=="authenticate");Assert.AreEqual(verified.Total,verified.Processed);
+   Assert.AreEqual("new",SessionStore.Load(path).Table);Assert.IsFalse(File.Exists(path+".tmp"));
+  }finally{File.Delete(path);}
+ }
  [TestMethod]
  [SupportedOSPlatform("windows")]
  public void GeneratedRowsShareOnlyExactStringsAcrossSnapshots() {
