@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Xml;
 using Npgsql;
+using Npgsql.PostgresTypes;
 using Microsoft.Data.SqlClient;
 [assembly:System.Runtime.CompilerServices.InternalsVisibleTo("Tests")]
 namespace DbEvidence;
@@ -43,7 +44,7 @@ public sealed class CaptureFailureException : InvalidOperationException {
   if(e is TimeoutException || e is SqlException sql && sql.Number == -2 || e.InnerException is TimeoutException) return "タイムアウト";
   if(e is Npgsql.PostgresException || e is SqlException) return "データベースエラー";
   if(e is System.IO.IOException || e is NpgsqlException) return "通信またはドライバーエラー";
-  if(e is InvalidCastException or NotSupportedException or OverflowException or FormatException) return "データ型または値の変換エラー";
+  if(e is InvalidCastException or NotSupportedException or OverflowException or FormatException or ArgumentOutOfRangeException) return "データ型または値の変換エラー";
   if(e is InvalidOperationException) return "取得データまたは設定エラー";
   return "その他のエラー";
  }
@@ -109,7 +110,7 @@ public static class Engine {
  var rows=new Dictionary<string,string?[]>(previous?.Rows.Count??(int)Math.Clamp(expectedRows,0,1_000_000),StringComparer.Ordinal);
  // 主キーなしの通番は取得内だけの識別子。DBの返却順を前後の行対応と解釈しない。
  var reuse=spec.Keys.Length>0&&previous!=null&&!previous.Keyless&&columns.SequenceEqual(previous.Columns,StringComparer.OrdinalIgnoreCase);
- var readers=Enumerable.Range(0,columns.Length).Select(i=>ValueReader(reader.GetFieldType(i))).ToArray();
+ var readers=Enumerable.Range(0,columns.Length).Select(i=>ReaderForColumn(reader,i)).ToArray();
  var keyValues=new string?[keys.Length];
  var cursor=reuse?previous!.Rows.GetEnumerator():default;
  string?[]? scratch=null;
@@ -127,7 +128,13 @@ public static class Engine {
  // 同じ位置の行は書式変換時の候補にすぎない。行の対応は必ず主キーで確認する。
  var candidate=reuse&&cursor.MoveNext()?cursor.Current:default;
  var row=scratch??new string?[columns.Length];scratch=null;
- for(var i=0;i<row.Length;i++)row[i]=currentReader.IsDBNull(i)?null:readers[i](currentReader,i,candidate.Value?[i]);
+ int column=0;
+ try {
+ for(;column<row.Length;column++)row[column]=currentReader.IsDBNull(column)?null:readers[column](currentReader,column,candidate.Value?[column]);
+ } catch(Exception e) when(e is InvalidCastException or NotSupportedException or OverflowException or FormatException or ArgumentOutOfRangeException) {
+ if(state!=null)state.Stage=$"行の読み取り（列 {column+1}）";
+ throw;
+ }
  if(matchIndexes.Length>0)ValidateMatchingRow(row,matchIndexes,matchingRows,spec,pg?"PostgreSQL":"SQL Server");
  for(var i=0;i<keys.Length;i++){keyValues[i]=row[keys[i]];if(keyValues[i]==null)throw new InvalidOperationException("主キーがNULLです。");}
  // 複合キーを区切り文字で連結すると値に区切り文字がある場合に衝突するため、JSON配列で識別する。
@@ -290,6 +297,26 @@ public static class Engine {
  }
  // 型は列ごとに一度だけ判定。主要な値型はobjectへのボックス化を避け、Normalizeと同じ書式を使う。
  internal delegate string? ReadValue(DbDataReader reader,int index,string? previous=null);
+ static ReadValue ReaderForColumn(DbDataReader reader,int i) {
+ if(reader is NpgsqlDataReader pg) {
+   PostgresType type=pg.GetPostgresType(i);
+   while(type is PostgresDomainType domain)type=domain.BaseType;
+   // Built-in PostgreSQL OIDs: date, timestamp, timestamptz.
+   if(type.OID is 1082 or 1114 or 1184)return PostgresTemporalReader(type.OID==1082);
+ }
+ return ValueReader(reader.GetFieldType(i));
+ }
+ static ReadValue PostgresTemporalReader(bool date) {
+ long last=default;string? text=null;
+ return (reader,index,previous)=>{
+ long raw=date?reader.GetFieldValue<int>(index):reader.GetFieldValue<long>(index);
+ if(text!=null&&raw==last)return text;
+ last=raw;
+ if(PostgresTemporal.TryDateTime(raw,date,out var d))return text=FormatValue(d,previous,PostgresTemporal.Format);
+ var extended=PostgresTemporal.Extended(raw,date);
+ return text=extended==previous?previous:extended;
+ };
+ }
  internal static ReadValue ValueReader(Type type)=>Type.GetTypeCode(type) switch {
  TypeCode.Int32=>static(r,i,p)=>FormatValue(r.GetInt32(i),p),
  TypeCode.Int64=>static(r,i,p)=>FormatValue(r.GetInt64(i),p),
