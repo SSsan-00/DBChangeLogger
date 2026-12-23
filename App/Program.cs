@@ -28,7 +28,7 @@ class MainForm:Form {
  readonly Button addFilter=new(){Text="＋ 条件を追加",AutoSize=true};
  readonly Button before=new(){Text="操作前を取得",AutoSize=true},after=new(){Text="操作後を取得・比較",AutoSize=true},copy=new(){Text="エビデンスをコピー",AutoSize=true,Enabled=false};
  readonly Button cancel=new(){Text="中断",AutoSize=true,Enabled=false};
- readonly Label rowCounts=new(){Text="取得対象件数: 未確認",AutoSize=true,MaximumSize=new Size(870,0)};CancellationTokenSource? execution;string? captureStage;
+ readonly Label rowCounts=new(){Text="取得対象件数: 未確認",AutoSize=true,MaximumSize=new Size(870,0)};CancellationTokenSource? execution;object? captureStage;
  readonly Label status=new(){AutoSize=true,MaximumSize=new Size(870,0)};readonly DataGridView grid=new(){Dock=DockStyle.Fill,Visible=false,ReadOnly=true,AllowUserToAddRows=false,AllowUserToDeleteRows=false,VirtualMode=true,ColumnHeadersVisible=false,RowHeadersVisible=false,BackgroundColor=SystemColors.Window,AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.None};
  EvidencePreview? preview;
  readonly bool demo;bool closingAllowed,stateBusy;string selectedTable="";ResultSummary[] results=[];
@@ -70,8 +70,8 @@ class MainForm:Form {
   var bounds=new Rectangle(e.RowBounds.Left,e.RowBounds.Top,grid.ClientSize.Width-SystemInformation.VerticalScrollBarWidth,e.RowBounds.Height-1);
   e.Graphics.FillRectangle(Brushes.White,bounds);bounds.Inflate(-4,0);TextRenderer.DrawText(e.Graphics,p.Rows[e.RowIndex][0].Value,grid.Font,bounds,Color.Black,TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);};
  Shown+=(_,_)=>{ResizeTargets();FitWindow();};grid.VisibleChanged+=(_,_)=>QueueFitWindow();status.SizeChanged+=(_,_)=>QueueFitWindow();rowCounts.SizeChanged+=(_,_)=>QueueFitWindow();
- before.Click+=async(_,_)=>await Execute(CaptureBefore);
- after.Click+=async(_,_)=>await Execute(CaptureAfter);
+ before.Click+=async(_,_)=>await Execute(CaptureBefore,true);
+ after.Click+=async(_,_)=>await Execute(CaptureAfter,true);
  copy.Click+=(_,_)=>{try{var data=new DataObject();data.SetData("XML Spreadsheet",false,new MemoryStream(Encoding.UTF8.GetBytes(spreadsheetXml!+"\0")));Clipboard.SetDataObject(data,true);status.Text="コピーしました。Excelの貼り付け先セルで Ctrl+V を押してください。";}catch{MessageBox.Show("コピーできませんでした。もう一度お試しください。");}};
  if(demo){
  var cases=multipleDemo?DemoEvidence.CreateMultiple():[DemoEvidence.CreateSingleUpdate()];using var book=new EvidenceWorkbook();
@@ -102,7 +102,7 @@ class MainForm:Form {
   null,null,null,null,spreadsheetXml,results,rowCounts.Text,finalStatus,"",targets.ToArray());
  stateBusy=true;Enabled=false;status.Text="前回の内容を暗号化して保存中…";
  try{await Task.Run(()=>SessionStore.Save(SessionStore.DefaultPath,state));status.Text=finalStatus;}
- finally{stateBusy=false;Enabled=true;}
+ finally{status.Text=finalStatus;stateBusy=false;Enabled=true;}
  }
  async Task RestoreSession() {
  if(!File.Exists(SessionStore.DefaultPath))return;
@@ -172,7 +172,7 @@ class MainForm:Form {
  return target with{PgSpec=p,SqlSpec=s,PgBefore=target.PgBefore is {} pb?pb with{Keyless=p.Keys.Length==0}:null,SqlBefore=target.SqlBefore is {} sb?sb with{Keyless=s.Keys.Length==0}:null};
  }
  async Task CaptureBefore(){
- if(targets.Count==0)targets.Add(BuildTarget());ClearCaptured();
+ if(targets.Count==0)targets.Add(BuildTarget());
  var captured=new List<TrackedTable>();var token=execution!.Token;
  // 全テーブルが成功してから基準を差し替える。途中で失敗した一部データを比較に使用しない。
  foreach(var saved in targets){
@@ -188,7 +188,7 @@ class MainForm:Form {
  }
  async Task CaptureAfter(){
  if(!HasBaseline)throw new InvalidOperationException("操作前を取得してください。");
- var token=execution!.Token;spreadsheetXml=null;results=[];RefreshResults();using var book=new EvidenceWorkbook();var completed=new List<TrackedTable>();
+ var token=execution!.Token;using var book=new EvidenceWorkbook();var completed=new List<TrackedTable>();
  foreach(var saved in targets){
  var target=AutomaticTarget(saved);
  var p=target.PgSpec;var s=target.SqlSpec;var pb=target.PgBefore!;var sb=target.SqlBefore!;
@@ -266,10 +266,10 @@ class MainForm:Form {
  }
  async Task<(Snapshot Pg,Snapshot Sql)> CaptureWithProgress(TableSpec pg,TableSpec sql,Snapshot? pgPrevious,Snapshot? sqlPrevious,string phase,(long Pg,long Sql) counts,CancellationToken token) {
  // ProgressはUIキューへ遅れて届く。完了した段階の通知で次段階の表示を上書きしないようstageも照合する。
- var stage=$"{pg.Name} / {phase}";captureStage=stage;var pgRead=0;var sqlRead=0;
+ var stage=$"{pg.Name} / {phase}";var marker=new object();captureStage=marker;var pgRead=0;var sqlRead=0;
  void ShowProgress()=>status.Text=$"{stage} 取得中: PG {pgRead:N0}件 / SQL Server {sqlRead:N0}件（中断できます）";
  ShowProgress();
- var progress=new Progress<(bool Pg,int Count)>(value=>{if(IsDisposed||token.IsCancellationRequested||captureStage!=stage)return;if(value.Pg)pgRead=value.Count;else sqlRead=value.Count;ShowProgress();});
+ var progress=new Progress<(bool Pg,int Count)>(value=>{if(IsDisposed||token.IsCancellationRequested||!ReferenceEquals(captureStage,marker))return;if(value.Pg)pgRead=value.Count;else sqlRead=value.Count;ShowProgress();});
  try{return await Engine.CapturePair(pgConnection,sqlConnection,pg,sql,pgPrevious,sqlPrevious,counts,token,progress);}
  finally{captureStage=null;}
  }
@@ -283,17 +283,19 @@ class MainForm:Form {
  return(p,s);
  }
  // DBドライバーの例外本文には接続先等が入り得る。UIへそのまま表示せず、共有時も詳細を漏らさない。
- async Task Execute(Func<Task> action){
- if(execution!=null)return;execution=new CancellationTokenSource();trackedList.Enabled=false;
+ async Task Execute(Func<Task> action,bool capturing=false){
+ if(execution!=null)return;if(capturing){spreadsheetXml=null;results=[];RefreshResults();}execution=new CancellationTokenSource();trackedList.Enabled=false;
  before.Enabled=after.Enabled=copy.Enabled=false;foreach(Control c in before.Parent!.Controls)c.Enabled=false;cancel.Enabled=true;foreach(var c in settings)c.Enabled=false;
- try{await action();}
- catch(OperationCanceledException){ClearCaptured();status.Text="中断しました。条件を調整し、操作前から取得してください。";}
- catch(FormatException){spreadsheetXml=null;status.Text="検索値を列の型へ変換できません。数値・日時・GUIDなどの入力形式を確認してください。";MessageBox.Show(status.Text,"検索条件エラー");}
- catch(OverflowException){spreadsheetXml=null;status.Text="検索値が列の型で扱える数値の範囲を超えています。";MessageBox.Show(status.Text,"検索条件エラー");}
- catch(ComparisonConfigurationException e){spreadsheetXml=null;status.Text=e.Message;MessageBox.Show(status.Text,"比較エラー");}
- catch(InvalidOperationException e) when(e.Message==Engine.ExcelLimitError){spreadsheetXml=null;status.Text=Engine.ExcelLimitError;MessageBox.Show(status.Text,"Excel出力エラー");}
- catch(Exception){spreadsheetXml=null;status.Text="取得に失敗しました。検索条件・接続設定・ネットワーク・読み取り権限・テーブル・主キー・列構成を確認してください。";MessageBox.Show(status.Text,"実行エラー");}
- finally{captureStage=null;execution.Dispose();execution=null;if(!HasBaseline)foreach(var c in settings)c.Enabled=true;trackedList.Enabled=true;foreach(Control c in before.Parent!.Controls)c.Enabled=true;cancel.Enabled=false;before.Enabled=!string.IsNullOrEmpty(pgConnection)&&(targets.Count>0||table.SelectedItem is CommonTable selected&&availableColumns.Length>0);after.Enabled=HasBaseline;copy.Enabled=spreadsheetXml!=null;try{await SaveSession();}catch{status.Text="処理は完了しましたが、前回の内容を保存できませんでした。空き容量・保存先の権限を確認してください。";}}
+ var completed=false;
+ try{await action();completed=true;}
+ catch(OperationCanceledException){status.Text=HasBaseline?"中断しました。以前の操作前データを保持しています。再取得できます。":"中断しました。操作前から取得してください。";}
+ catch(CaptureFailureException e){status.Text=$"取得に失敗しました。{e.Provider} / {e.Stage} / 読取済み {e.CompletedRows:N0}件 / {e.Reason}。"+(HasBaseline?"以前の操作前データを保持しています。再取得できます。":"");MessageBox.Show(status.Text,"実行エラー");}
+ catch(FormatException){status.Text="検索値を列の型へ変換できません。数値・日時・GUIDなどの入力形式を確認してください。";MessageBox.Show(status.Text,"検索条件エラー");}
+ catch(OverflowException){status.Text="検索値が列の型で扱える数値の範囲を超えています。";MessageBox.Show(status.Text,"検索条件エラー");}
+ catch(ComparisonConfigurationException e){status.Text=e.Message;MessageBox.Show(status.Text,"比較エラー");}
+ catch(InvalidOperationException e) when(e.Message==Engine.ExcelLimitError){status.Text=Engine.ExcelLimitError;MessageBox.Show(status.Text,"Excel出力エラー");}
+ catch(Exception){status.Text="取得に失敗しました。検索条件・接続設定・ネットワーク・読み取り権限・テーブル・主キー・列構成を確認してください。";MessageBox.Show(status.Text,"実行エラー");}
+ finally{if(!completed&&HasBaseline&&!status.Text.Contains("以前の操作前データ",StringComparison.Ordinal))status.Text+=" 以前の操作前データを保持しています。再取得できます。";captureStage=null;execution.Dispose();execution=null;if(!HasBaseline)foreach(var c in settings)c.Enabled=true;trackedList.Enabled=true;foreach(Control c in before.Parent!.Controls)c.Enabled=true;cancel.Enabled=false;before.Enabled=!string.IsNullOrEmpty(pgConnection)&&(targets.Count>0||table.SelectedItem is CommonTable selected&&availableColumns.Length>0);after.Enabled=HasBaseline;copy.Enabled=spreadsheetXml!=null;try{await SaveSession();}catch{status.Text+=" 前回の内容を保存できませんでした。空き容量・保存先の権限を確認してください。";}}
  }
 }
 

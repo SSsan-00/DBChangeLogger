@@ -103,7 +103,8 @@ public class CapturePerformanceTests
                 await Assert.ThrowsAsync<OperationCanceledException>(()=>Engine.CapturePair(pg,sql,p,s,cancellationToken:cancel.Token,progress:progress));
                 Assert.IsTrue(progress.Received,"取得途中の進捗から中断できること。");
             }
-            await Assert.ThrowsAsync<DbException>(()=>Engine.CapturePair(pg,sql,p,s with{Name=name+"_missing"}));
+            var failure=await Assert.ThrowsExactlyAsync<CaptureFailureException>(()=>Engine.CapturePair(pg,sql,p,s with{Name=name+"_missing"}));
+            Assert.AreEqual("SQL Server",failure.Provider);Assert.AreEqual("データベースエラー",failure.Reason);
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(report))!);
             File.WriteAllText(report,JsonSerializer.Serialize(new{RowsPerDatabase=count,Columns=8,Measurements=measurements},new JsonSerializerOptions{WriteIndented=true}));
         }

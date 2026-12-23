@@ -26,24 +26,76 @@ public record PreviewCell(string Value,string Color) {
   previous!=null&&previous.Color==color&&previous.Value==value?previous:new(value,color);
 }
 public record EvidencePreview(PreviewCell[][] Rows,int ColumnCount);
+// Diagnostic fields are fixed labels and a completed-row count; driver messages are never exposed.
+public sealed class CaptureFailureException : InvalidOperationException {
+ public string Provider { get; }
+ public string Stage { get; }
+ public int CompletedRows { get; }
+ public string Reason { get; }
+ internal CaptureFailureException(bool pg,string stage,int rows,Exception error):base("Database capture failed.") {
+  Provider=pg?"PostgreSQL":"SQL Server";Stage=stage;CompletedRows=rows;
+  Reason=stage=="接続"?"接続設定または接続エラー":Classify(error);
+ }
+ static string Classify(Exception e) {
+  if(e is PostgresException { SqlState: "57014" }) return "サーバーによる中断（時間制限またはキャンセル）";
+  if(e is InvalidOperationException { Message: "主キーがNULLです。" }) return "主キーがNULLです";
+  if(e is InvalidOperationException { Message: "主キーが一意ではありません。" }) return "主キーが重複しています";
+  if(e is TimeoutException || e is SqlException sql && sql.Number == -2 || e.InnerException is TimeoutException) return "タイムアウト";
+  if(e is Npgsql.PostgresException || e is SqlException) return "データベースエラー";
+  if(e is System.IO.IOException || e is NpgsqlException) return "通信またはドライバーエラー";
+  if(e is InvalidCastException or NotSupportedException or OverflowException or FormatException) return "データ型または値の変換エラー";
+  if(e is InvalidOperationException) return "取得データまたは設定エラー";
+  return "その他のエラー";
+ }
+}
+internal sealed class CaptureState { public string Stage="接続"; public int Rows; }
 public static class Engine {
  public const string ExcelLimitError="Excelの上限（1セル32,767文字、1,048,576行、16,384列）を超えるため、エビデンスをコピーできません。対象を絞ってください。";
  static string Q(string s, bool pg) => pg ? "\""+s.Replace("\"","\"\"")+"\"" : "["+s.Replace("]","]]")+"]";
  public static string? Normalize(object v) => v switch { DBNull => null, byte[] b => Convert.ToHexString(b), DateTime d => d.ToString("yyyy-MM-ddTHH:mm:ss.fffffff",CultureInfo.InvariantCulture), DateTimeOffset d => d.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffffff",CultureInfo.InvariantCulture), decimal d => d.ToString("G29",CultureInfo.InvariantCulture), IFormattable f => f.ToString(null,CultureInfo.InvariantCulture), _ => v.ToString() };
  public static async Task<Snapshot> Capture(bool pg,string connection,TableSpec spec,Snapshot? previous=null,CancellationToken cancellationToken=default,IProgress<int>? progress=null,long expectedRows=0) {
+ var state=new CaptureState();
+ try {
  if(spec.Keys.Length==0&&!spec.AutoMatch) throw new InvalidOperationException("主キーを指定してください。");
  await using DbConnection db=pg?new NpgsqlConnection(connection):new SqlConnection(connection);
  await db.OpenAsync(cancellationToken);
- // 1回の取得内で整合性を保つ。SQL Serverでは更新を待たせる可能性があり、両DB間の同時点性は保証しない。
+ state.Stage="トランザクション開始";
+ // Serializable is retained for the entire read.
  await using var tx=await db.BeginTransactionAsync(System.Data.IsolationLevel.Serializable,cancellationToken);
+ state.Stage="クエリ開始";
  await using var cmd=CreateSelectCommand(db,pg,spec);cmd.Transaction=tx;
+ (string[] columns,Dictionary<string,string?[]> rows) result;
+ if(pg) {
+ // A cursor belongs to this connection and transaction. Each FETCH retains the existing command timeout.
+ cmd.CommandText="DECLARE dbcl_capture NO SCROLL CURSOR FOR "+cmd.CommandText;
+ await cmd.ExecuteNonQueryAsync(cancellationToken);
+ await using var fetch=db.CreateCommand();fetch.Transaction=tx;fetch.CommandTimeout=cmd.CommandTimeout;
+ fetch.CommandText="FETCH FORWARD 5000 FROM dbcl_capture";
+ await using var reader=await fetch.ExecuteReaderAsync(cancellationToken);
+ state.Stage="行の読み取り";
+ result=await ReadRows(reader,pg,spec,previous,cancellationToken,progress,expectedRows,state,async current=>{
+  await current.DisposeAsync();return await fetch.ExecuteReaderAsync(cancellationToken);
+ },5000);
+ await reader.DisposeAsync();
+ fetch.CommandText="CLOSE dbcl_capture";await fetch.ExecuteNonQueryAsync(cancellationToken);
+ } else {
  await using var reader=await cmd.ExecuteReaderAsync(cancellationToken);
- var (columns,rows)=await ReadRows(reader,pg,spec,previous,cancellationToken,progress,expectedRows);
- await reader.DisposeAsync();await tx.CommitAsync(cancellationToken);
+ state.Stage="行の読み取り";
+ result=await ReadRows(reader,pg,spec,previous,cancellationToken,progress,expectedRows,state);
+ }
+ state.Stage="確定";
+ await tx.CommitAsync(cancellationToken);
+ var (columns,rows)=result;
  return new(columns,rows,DateTimeOffset.UtcNow,spec.Keys.Length==0);
+ } catch(OperationCanceledException) when(cancellationToken.IsCancellationRequested) { throw; }
+ catch(Exception) when(cancellationToken.IsCancellationRequested) { throw new OperationCanceledException(cancellationToken); }
+ catch(ComparisonConfigurationException) { throw; }
+ catch(FormatException) when(state.Stage=="クエリ開始") { throw; }
+ catch(OverflowException) when(state.Stage=="クエリ開始") { throw; }
+ catch(Exception e) { throw new CaptureFailureException(pg,state.Stage,state.Rows,e); }
  }
  internal static async Task<(string[] Columns,Dictionary<string,string?[]> Rows)> ReadRows(DbDataReader reader,bool pg,TableSpec spec,
- Snapshot? previous,CancellationToken cancellationToken,IProgress<int>? progress,long expectedRows) {
+ Snapshot? previous,CancellationToken cancellationToken,IProgress<int>? progress,long expectedRows,CaptureState? state=null,Func<DbDataReader,Task<DbDataReader>>? nextBatch=null,int batchSize=0) {
  var columns=Enumerable.Range(0,reader.FieldCount).Select(reader.GetName).ToArray();
  if(columns.Distinct(StringComparer.OrdinalIgnoreCase).Count()!=columns.Length) throw new InvalidOperationException("重複する列名があります。");
  var keys=spec.Keys.Select(k=>Array.FindIndex(columns,c=>string.Equals(c,k,StringComparison.OrdinalIgnoreCase))).ToArray();
@@ -61,7 +113,12 @@ public static class Engine {
  var keyValues=new string?[keys.Length];
  var cursor=reuse?previous!.Rows.GetEnumerator():default;
  string?[]? scratch=null;
- while(await reader.ReadAsync(cancellationToken)) {
+ var currentReader=reader;
+ try {
+ while(true) {
+ var batchRows=0;
+ while(await currentReader.ReadAsync(cancellationToken)) {
+ batchRows++;
  // 実際に100万件を超えてから、通常の倍増を繰り返さずに予約する。過小・過大なCOUNTでも最後まで読む。
  if(rows.Count==1_000_000&&expectedRows is >1_000_000 and <=3_000_000) {
  rows.EnsureCapacity((int)expectedRows);
@@ -70,7 +127,7 @@ public static class Engine {
  // 同じ位置の行は書式変換時の候補にすぎない。行の対応は必ず主キーで確認する。
  var candidate=reuse&&cursor.MoveNext()?cursor.Current:default;
  var row=scratch??new string?[columns.Length];scratch=null;
- for(var i=0;i<row.Length;i++)row[i]=reader.IsDBNull(i)?null:readers[i](reader,i,candidate.Value?[i]);
+ for(var i=0;i<row.Length;i++)row[i]=currentReader.IsDBNull(i)?null:readers[i](currentReader,i,candidate.Value?[i]);
  if(matchIndexes.Length>0)ValidateMatchingRow(row,matchIndexes,matchingRows,spec,pg?"PostgreSQL":"SQL Server");
  for(var i=0;i<keys.Length;i++){keyValues[i]=row[keys[i]];if(keyValues[i]==null)throw new InvalidOperationException("主キーがNULLです。");}
  // 複合キーを区切り文字で連結すると値に区切り文字がある場合に衝突するため、JSON配列で識別する。
@@ -84,8 +141,13 @@ public static class Engine {
  if(same){if(matchingRows==null)scratch=row;row=old;}
  }
  if(!rows.TryAdd(key,row)){if(spec.BusinessIdentity)throw ConfigurationError(spec,$"{(pg?"PostgreSQL":"SQL Server")}の操作前後の識別列（{string.Join(", ",spec.Keys)}）が重複しています。別の対応列を選択してください。");throw new InvalidOperationException("主キーが一意ではありません。");}
+ if(state!=null)state.Rows=rows.Count;
  if(rows.Count%10000==0)progress?.Report(rows.Count);
  }
+ if(nextBatch==null||batchRows<batchSize)break;
+ currentReader=await nextBatch(currentReader);
+ }
+ } finally { if(!ReferenceEquals(currentReader,reader))await currentReader.DisposeAsync(); }
  progress?.Report(rows.Count);return(columns,rows);
  }
  // ASCII数字だけの単一キーはJSONでエスケープ不要。旧キーは括弧・引用符も含めて照合する。
@@ -280,10 +342,19 @@ public static class Engine {
  }
  // 件数確認はCaptureとは別クエリ。間のDB更新でずれるため、最終的な件数表示にはSnapshot.Rows.Countを使う。
  public static async Task<long> CountRows(bool pg,string connection,TableSpec spec,CancellationToken cancellationToken=default) {
+ var stage="接続";
+ try {
  await using DbConnection db=pg?new NpgsqlConnection(connection):new SqlConnection(connection);
  await db.OpenAsync(cancellationToken);
+ stage="件数確認";
  await using var command=CreateCountCommand(db,pg,spec);
  return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken),CultureInfo.InvariantCulture);
+ } catch(OperationCanceledException) when(cancellationToken.IsCancellationRequested) { throw; }
+ catch(Exception) when(cancellationToken.IsCancellationRequested) { throw new OperationCanceledException(cancellationToken); }
+ catch(FormatException) { throw; }
+ catch(OverflowException) { throw; }
+ catch(ComparisonConfigurationException) { throw; }
+ catch(Exception e) { throw new CaptureFailureException(pg,stage,0,e); }
  }
  public static DbCommand CreateCountCommand(DbConnection db,bool pg,TableSpec spec)=>CreateQueryCommand(db,pg,spec,true);
  public static DbCommand CreateSelectCommand(DbConnection db,bool pg,TableSpec spec)=>CreateQueryCommand(db,pg,spec,false);
