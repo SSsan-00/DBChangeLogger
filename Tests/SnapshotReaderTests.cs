@@ -18,6 +18,22 @@ public class SnapshotReaderTests
     }
 
     [TestMethod]
+    public async Task BatchesKeepReuseProgressAndDuplicateDetectionAcrossBoundaries()
+    {
+        DataTable Table(params int[] ids) { var t=new DataTable();t.Columns.Add("id",typeof(int));foreach(var id in ids)t.Rows.Add(id);return t; }
+        var before=await Read(Table(1,2,3,4));
+        using var first=Table(1,2).CreateDataReader();
+        var remaining=new Queue<DataTable>([Table(3,4),Table()]);var progress=new List<int>();
+        var (columns,rows)=await Engine.ReadRows(first,true,spec,before,default,new InlineProgress(progress.Add),1,null,
+            async current=>{await current.DisposeAsync();return remaining.Dequeue().CreateDataReader();},2);
+        Assert.AreEqual(4,rows.Count);Assert.AreSame(before.Rows["[\"3\"]"],rows["[\"3\"]"]);CollectionAssert.AreEqual(new[]{4},progress);
+        using var duplicate=Table(1,2).CreateDataReader();
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(()=>Engine.ReadRows(duplicate,true,spec,null,default,null,0,null,
+            async current=>{await current.DisposeAsync();return Table(3,1).CreateDataReader();},2));
+    }
+    sealed class InlineProgress(Action<int> action):IProgress<int> { public void Report(int value)=>action(value); }
+
+    [TestMethod]
     public async Task GeneratedRowsPreserveCanonicalValuesAndKeysAcrossReordering()
     {
         var table=new DataTable();

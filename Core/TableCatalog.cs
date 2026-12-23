@@ -52,12 +52,18 @@ public static class TableCatalog {
   return pg.GroupBy(c=>c.Name,StringComparer.OrdinalIgnoreCase).Where(g=>g.Count()==1&&names.Contains(g.Key)).Select(g=>g.Single()).ToArray();
  }
  public static async Task<TableColumn[]> ReadColumns(bool pg,string connection,string table,CancellationToken token=default) {
+  var stage="接続";
+  try {
   await using DbConnection db=pg?new NpgsqlConnection(connection):new SqlConnection(connection);await db.OpenAsync(token);
+  stage="列定義確認";
   await using var cmd=Engine.CreateSelectCommand(db,pg,new(pg?"public":"dbo",table,[],[]));
   // 選んだテーブルの定義だけ取得する。行データや全1000テーブル分の列定義を先読みしない。
   cmd.CommandText+=" WHERE 1=0";
   await using var reader=await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SchemaOnly,token);
   return reader.GetColumnSchema().Select(c=>new TableColumn(c.ColumnName!,c.DataType?.Name??"",(c.DataTypeName??"").ToLowerInvariant())).ToArray();
+  } catch(OperationCanceledException) when(token.IsCancellationRequested) { throw; }
+  catch(Exception) when(token.IsCancellationRequested) { throw new OperationCanceledException(token); }
+  catch(Exception e) { throw new CaptureFailureException(pg,stage,0,e); }
  }
  public static CommonTable[] Common(IEnumerable<DatabaseTable> pg,IEnumerable<DatabaseTable> sql) {
   // 大文字小文字だけが違う複数テーブルは、自動対応付けが曖昧になるため候補から除く。
