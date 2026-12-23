@@ -13,6 +13,7 @@ public record TrackedTable(TableSpec PgSpec,TableSpec SqlSpec,Snapshot? PgBefore
 // DTO変更時はVersionとLoadの受け入れ条件も見直す。無条件に旧データを新仕様として解釈しない。
 public record SavedSession(int Version,string ConnectionId,string Table,string Columns,string Ignored,SavedFilter[] Filters,
  TableSpec? PgSpec,TableSpec? SqlSpec,Snapshot? PgBefore,Snapshot? SqlBefore,string? SpreadsheetXml,ResultSummary[] Results,string Counts,string Status,string TableSearch="",TrackedTable[]? Targets=null,string[]? MatchKeys=null,string[]? ComparisonIgnored=null,bool AutoMatch=false);
+public record SessionSaveProgress(string Stage,long Processed=0,long? Total=null);
 [SupportedOSPlatform("windows")]
 public static class SessionStore {
  public static string DefaultPath=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"DBChangeLogger","session.bin");
@@ -28,7 +29,9 @@ public static class SessionStore {
  }
  // 形式: magic / DPAPI鍵長 / DPAPI鍵 / IV / 暗号化したBrotli(JSON) / HMAC-SHA256。
  // 大量スナップショットを丸ごと別バッファへ複製しないよう、圧縮・暗号化をストリームで行う。
- public static void Save(string path,SavedSession session) {
+ public static void Save(string path,SavedSession session)=>Save(path,session,CancellationToken.None);
+ public static void Save(string path,SavedSession session,CancellationToken cancellationToken,IProgress<SessionSaveProgress>? progress=null) {
+  cancellationToken.ThrowIfCancellationRequested();
   Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);var temporary=path+".tmp";
   var key=RandomNumberGenerator.GetBytes(64);
   try {
@@ -37,13 +40,31 @@ public static class SessionStore {
     // 接続設定の共通鍵とは分離。取得データは同じWindowsユーザーだけが復号できる。
     var protectedKey=ProtectedData.Protect(key,null,DataProtectionScope.CurrentUser);
     using(var writer=new BinaryWriter(file,System.Text.Encoding.UTF8,true)){writer.Write(0x314C4244);writer.Write(protectedKey.Length);writer.Write(protectedKey);writer.Write(aes.IV);}
+    progress?.Report(new("serialize"));
     using(var crypto=new CryptoStream(file,aes.CreateEncryptor(),CryptoStreamMode.Write,true))
-     using(var compressed=new BrotliStream(crypto,CompressionLevel.Fastest,true))JsonSerializer.Serialize(compressed,session,WriteOptions);
-    file.Position=0;using var mac=new HMACSHA256(key[32..]);var tag=mac.ComputeHash(file);file.Write(tag);file.Flush(true);
+     using(var compressed=new BrotliStream(crypto,CompressionLevel.Fastest,true))
+      using(var checkedStream=new SaveWriteStream(compressed,cancellationToken,progress))JsonSerializer.Serialize(checkedStream,session,WriteOptions);
+    cancellationToken.ThrowIfCancellationRequested();
+    file.Position=0;var total=file.Length;using var mac=IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256,key[32..]);var buffer=new byte[65536];
+    var timer=System.Diagnostics.Stopwatch.StartNew();progress?.Report(new("authenticate",0,total));
+    while(file.Position<total){cancellationToken.ThrowIfCancellationRequested();var count=file.Read(buffer,0,(int)Math.Min(buffer.Length,total-file.Position));if(count==0)throw new EndOfStreamException();mac.AppendData(buffer,0,count);if(file.Position==count||timer.ElapsedMilliseconds>=150){progress?.Report(new("authenticate",file.Position,total));timer.Restart();}}
+    progress?.Report(new("authenticate",total,total));
+    cancellationToken.ThrowIfCancellationRequested();progress?.Report(new("flush"));cancellationToken.ThrowIfCancellationRequested();file.Write(mac.GetHashAndReset());file.Flush(true);
    }
+   // 通知を受けたUIは中断ボタンを無効にする。最後の確認以降は置換を完了する。
+   cancellationToken.ThrowIfCancellationRequested();progress?.Report(new("commit"));cancellationToken.ThrowIfCancellationRequested();
    // 書き込み完了後に同一フォルダー内で置換し、保存失敗で前回のファイルを壊さない。
    File.Move(temporary,path,true);
   } finally {CryptographicOperations.ZeroMemory(key);if(File.Exists(temporary))File.Delete(temporary);}
+ }
+ sealed class SaveWriteStream(Stream inner,CancellationToken token,IProgress<SessionSaveProgress>? progress):Stream {
+  long written;bool reported;readonly System.Diagnostics.Stopwatch timer=System.Diagnostics.Stopwatch.StartNew();
+  public override void Write(byte[] buffer,int offset,int count)=>Write(buffer.AsSpan(offset,count));
+  public override void Write(ReadOnlySpan<byte> buffer){token.ThrowIfCancellationRequested();inner.Write(buffer);written+=buffer.Length;if(!reported||timer.ElapsedMilliseconds>=150){reported=true;progress?.Report(new("serialize",written));timer.Restart();}}
+  public override void Flush(){token.ThrowIfCancellationRequested();inner.Flush();}
+  public override bool CanRead=>false;public override bool CanSeek=>false;public override bool CanWrite=>true;
+  public override long Length=>throw new NotSupportedException();public override long Position{get=>throw new NotSupportedException();set=>throw new NotSupportedException();}
+  public override int Read(byte[] buffer,int offset,int count)=>throw new NotSupportedException();public override long Seek(long offset,SeekOrigin origin)=>throw new NotSupportedException();public override void SetLength(long value)=>throw new NotSupportedException();
  }
  public static SavedSession Load(string path) {
   using var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,65536);
