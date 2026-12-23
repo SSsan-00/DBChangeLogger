@@ -23,9 +23,10 @@ Compress-Archive -LiteralPath $windowsFiles -DestinationPath (Join-Path $PSScrip
 # 共有可能なファイルだけを列挙する。ローカル設定、bin/obj、テスト生成物は含めない。
 $sourceFiles = @(
     'App\App.csproj', 'App\Program.cs',
-    'Core\Core.csproj', 'Core\Engine.cs', 'Core\EvidenceWorkbook.cs', 'Core\DemoEvidence.cs', 'Core\ConnectionSettings.cs', 'Core\TableCatalog.cs', 'Core\SessionStore.cs',
+    'Core\Core.csproj', 'Core\Engine.cs', 'Core\EvidenceWorkbook.cs', 'Core\DemoEvidence.cs', 'Core\ConnectionSettings.cs', 'Core\TableCatalog.cs', 'Core\SessionStore.cs', 'Core\PostgresTemporal.cs',
     'Configure\Configure.csproj', 'Configure\Program.cs', 'Configure\PrivateConnections.example.txt',
-    'Tests\Tests.csproj', 'Tests\DatabaseIntegrationTests.cs', 'Tests\EvidenceTests.cs', 'Tests\GeneratedEvidenceTests.cs', 'Tests\ExcelArtifactTests.cs', 'Tests\ConnectionSettingsTests.cs', 'Tests\ConfigureTests.cs', 'Tests\LargeTableTests.cs', 'Tests\TableCatalogTests.cs', 'Tests\SessionStoreTests.cs', 'Tests\CapturePerformanceTests.cs', 'Tests\ComparisonSettingsTests.cs'
+    'Tests\Tests.csproj', 'Tests\DatabaseIntegrationTests.cs', 'Tests\EvidenceTests.cs', 'Tests\GeneratedEvidenceTests.cs', 'Tests\ExcelArtifactTests.cs', 'Tests\ConnectionSettingsTests.cs', 'Tests\ConfigureTests.cs', 'Tests\LargeTableTests.cs', 'Tests\TableCatalogTests.cs', 'Tests\SessionStoreTests.cs', 'Tests\CapturePerformanceTests.cs', 'Tests\ComparisonSettingsTests.cs',
+    'Tests\IsolatedCaptureTests.cs', 'Tests\PostgresTemporalTests.cs', 'Tests\SnapshotReaderTests.cs', 'Tests\ThreeMillionTests.cs'
 )
 Add-Type -AssemblyName System.IO.Compression
 $archivePath = Join-Path $PSScriptRoot 'artifacts\DBChangeLogger-Source.zip'
