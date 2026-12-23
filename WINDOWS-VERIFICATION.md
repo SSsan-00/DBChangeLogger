@@ -294,3 +294,10 @@ Npgsqlの[日時型の公式仕様](https://www.npgsql.org/doc/types/datetime.ht
 - [測定条件・結果](BENCHMARK-SESSION.md)。起動時の一覧と列定義の読込は状態表示が変わるため省略を前提にしていない。実DBや接続設定は使用していない。
 
 最終候補を別実行で再確認：SDK 9.0.313、Release ビルド警告・エラー0、通常90件成功・外部DB未設定3件スキップ。合成各300万行×8列の GeneratedSessionRoundTrip が成功（取得、保存12.5397秒、復元23.7480秒、再取得・比較・XML、暗号化118,989,822 B、ピーク3,871.1 MiB）。実行者のNuGet環境を復元後に実施。単独計測であり、300万行の高速化率や実DB・Excel貼り付けの計測ではない。
+
+## 2026-12-23 ソースZIPの配布回帰
+
+- 基準main e57ccf9 の `Publish.ps1 -DemoOnly` を隔離チェックアウトで実行。独自ソースZIPから Core/PostgresTemporal.cs と4テストファイルが欠落し、展開先のテストビルドが CS0103 3件で失敗することを再現。
+- 明示許可リストに5ファイルを追加。Gitチェックアウトで `./Publish.ps1 -DemoOnly` の直後に `./Test-DemoPackage.ps1` を実行し、Git管理下のプロジェクト入力とアーカイブ内容が一致することを検査する。実接続情報・設定済み配布物がない隔離チェックアウトで行う。
+- Windows / SDK 9.0.313、修正後のソースZIPは29ファイル、デモ実行ZIPはEXEとSNI DLLの2ファイルのみ。合成の非公開設定・bin/obj・セッション等を配置しても混入せず、展開したプロジェクト入力のSHA256は一致。
+- Git不要のクリーン展開先で日付変換3件、通常89件が成功（実DB・Excel・任意性能試験は対象外）。自己完結Windows publish と未設定テンプレートでのConfigureビルドも成功。実DB接続、業務用配布物への書込み、GitHub Releaseの更新は未実施。
