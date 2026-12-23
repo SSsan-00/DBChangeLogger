@@ -33,6 +33,24 @@ public sealed class PostgresTemporalTests {
     }
 
     [TestMethod]
+    public void GregorianCyclesPreserveExtendedDatesAndSubsecondTimes() {
+        // 独立した DateTime の暦を400年ずつ平行移動する。紀元前は西暦0年を1 BCと表示。
+        var random=new Random(95000);
+        foreach(var cycles in new[]{-16,-6,20,21,729}) {
+            for(var i=0;i<1000;i++) {
+                var date=new DateTime(2000,1,1).AddDays(random.Next(146097));
+                var micros=random.NextInt64(DayMicros);
+                var year=date.Year+400*cycles;
+                var days=Days(date)+146097L*cycles;
+                string Expected(DateTime dt)=>(year<=0?1-year:year).ToString("D4",CultureInfo.InvariantCulture)
+                    +dt.ToString("-MM-ddTHH:mm:ss.fffffff",CultureInfo.InvariantCulture)+(year<=0?" BC":"");
+                Assert.AreEqual(Expected(date),Format(days,true));
+                Assert.AreEqual(Expected(date.AddTicks(micros*10)),Format(checked(days*DayMicros+micros),false));
+            }
+        }
+    }
+
+    [TestMethod]
     public void GeneratedRepresentableValuesExactlyMatchLegacyFormatting() {
         var random=new Random(10000);
         for(var i=0;i<20000;i++) {

@@ -11,6 +11,25 @@ public class SessionStoreTests {
  sealed class InlineProgress(Action<SessionSaveProgress> action):IProgress<SessionSaveProgress> {public void Report(SessionSaveProgress progress)=>action(progress);}
  [TestMethod]
  [SupportedOSPlatform("windows")]
+ public void SavedFileStampDetectsReplacementWithSameLengthAndWriteTime() {
+  if(!OperatingSystem.IsWindows()){Assert.Inconclusive("Windows のファイル ID を検証します。");return;}
+  var path=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".bin");
+  var state=new SavedSession(5,"test","table","","",[],null,null,null,null,null,[],"","");
+  try {
+   var stamp=SessionStore.SaveWithStamp(path,state,default,null);
+   Assert.IsTrue(stamp.HasValue);
+   Assert.AreEqual(stamp,SessionStore.FileStamp.Read(path));
+   var time=File.GetLastWriteTimeUtc(path);
+   var bytes=File.ReadAllBytes(path);bytes[^1]^=1;
+   File.WriteAllBytes(path+".other",bytes);File.SetLastWriteTimeUtc(path+".other",time);
+   File.Move(path+".other",path,true);
+   Assert.AreEqual(time,File.GetLastWriteTimeUtc(path));
+   Assert.AreNotEqual(stamp,SessionStore.FileStamp.Read(path));
+   File.Delete(path);Assert.IsNull(SessionStore.FileStamp.Read(path));
+  }finally{File.Delete(path);File.Delete(path+".other");}
+ }
+ [TestMethod]
+ [SupportedOSPlatform("windows")]
  public void CancellationDuringWritingOrAuthenticationKeepsPreviousFile() {
   if(!OperatingSystem.IsWindows()){Assert.Inconclusive("Windows DPAPIの検証です。");return;}
   var path=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".bin");
@@ -36,6 +55,50 @@ public class SessionStoreTests {
    }
    var verified=updates.Last(p=>p.Stage=="authenticate");Assert.AreEqual(verified.Total,verified.Processed);
    Assert.AreEqual("new",SessionStore.Load(path).Table);Assert.IsFalse(File.Exists(path+".tmp"));
+  }finally{File.Delete(path);}
+ }
+ [TestMethod]
+ [SupportedOSPlatform("windows")]
+ public void RestoreCancellationAndTamperingNeverPublishPartialRows() {
+  if(!OperatingSystem.IsWindows()){Assert.Inconclusive("Windows DPAPIの検証です。");return;}
+  var path=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".bin");
+  var rows=Enumerable.Range(0,30000).ToDictionary(i=>i.ToString(),i=>new string?[]{
+   i.ToString(),"10000-01-01T12:34:56.1234560",i%2==0?null:"",i%3==0?"\\n":"\n"});
+  var left=new Snapshot(["id","date","label","text"],rows,DateTimeOffset.UnixEpoch);
+  var right=left with{Rows=rows.Reverse().Take(10002).ToDictionary()};
+  var state=new SavedSession(5,"test","old","","",[],null,null,left,right,null,[],"","");
+  try {
+   SessionStore.Save(path,state);var original=File.ReadAllBytes(path);
+   // 中断済みならファイルを開く前に、呼び出し元のトークンで終了する。
+   var canceled=new CancellationToken(true);
+   var early=Assert.Throws<OperationCanceledException>(()=>SessionStore.Load(path+".missing",canceled));
+   Assert.AreEqual(canceled,early.CancellationToken);
+   foreach(var stage in new[]{"authenticate","restore"}) {
+    using var cts=new CancellationTokenSource();
+    var progress=new InlineProgress(p=>{if(p.Stage==stage&&p.Processed>0)cts.Cancel();});
+    var error=Assert.Throws<OperationCanceledException>(()=>SessionStore.Load(path,cts.Token,progress));
+    Assert.AreEqual(cts.Token,error.CancellationToken);
+    CollectionAssert.AreEqual(original,File.ReadAllBytes(path));
+   }
+   var events=new List<SessionSaveProgress>();
+   var actual=SessionStore.Load(path,default,new InlineProgress(events.Add));
+   Assert.AreEqual(JsonSerializer.Serialize(state),JsonSerializer.Serialize(actual));
+   var start=8+BitConverter.ToInt32(original,4)+16;
+   var end=original.Length-32;
+   foreach(var (stage,total) in new[]{("authenticate",end),("restore",end-start)}) {
+    var phase=events.Where(p=>p.Stage==stage).ToArray();
+    Assert.IsTrue(phase.Length>0&&phase.All(p=>p.Total==total&&p.Processed>=0));
+    Assert.IsTrue(phase.Select(p=>p.Processed).SequenceEqual(phase.Select(p=>p.Processed).Order()));
+    Assert.AreEqual((long)total,phase[^1].Processed);
+   }
+   Assert.IsTrue(events.FindLastIndex(p=>p.Stage=="authenticate")<events.FindIndex(p=>p.Stage=="restore"));
+   // IV、暗号文、タグの各1ビット変更で復号前に失敗すること。
+   foreach(var offset in new[]{start-1,start,end-1,end,original.Length-1}) {
+    var changed=original.ToArray();changed[offset]^=1;File.WriteAllBytes(path,changed);
+    events.Clear();
+    Assert.ThrowsExactly<CryptographicException>(()=>SessionStore.Load(path,default,new InlineProgress(events.Add)));
+    Assert.IsFalse(events.Any(p=>p.Stage=="restore"));
+   }
   }finally{File.Delete(path);}
  }
  [TestMethod]
